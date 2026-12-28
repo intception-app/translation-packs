@@ -4,31 +4,56 @@
     {
       "id": "reverse-1999",
       "name": "Reverse: 1999",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "exe": "reverse1999.exe",
       "source_lang": "en",
-      "url": "https://raw.githubusercontent.com/intception-app/translation-packs/main/translation-pack-releases/reverse-1999-1.0.0.zip",
-      "size_bytes": 299604,
+      "url": "https://raw.githubusercontent.com/intception-app/translation-packs/main/translation-pack-releases/reverse-1999-1.1.0.zip",
+      "size_bytes": 670941,
       "files": [
         {
+          "name": "ch-0.jsonl",
+          "sha256": "a5b4dc40fc10fca411c70a723e41ddc2b068de68e16309cf98cc127526f54f5c",
+          "size": 93978
+        },
+        {
+          "name": "ch-1.jsonl",
+          "sha256": "c231567a03dfa3f1bdae1e77800ef72a57fddfa3a7ef369cbadbff70f50ceec7",
+          "size": 258715
+        },
+        {
           "name": "ch-14.jsonl",
-          "sha256": "ad159a141953dc145fa8558926140265696310b29da69d088ae70f62d453d2a5",
-          "size": 956693
+          "sha256": "b0814e203b4fb06d7ba4a2350691c46ee99e300602ed51004bab91cae9eb6a6b",
+          "size": 931746
         },
         {
           "name": "ch-14sp.jsonl",
-          "sha256": "4cb07284d5cf2971811e320562e8e3ce14c1f341328bbfaf71c12fddb529e030",
-          "size": 248019
+          "sha256": "9ed5320a4587a832c7087004a2c8ed73c270c65cafe365d300d528a556f02341",
+          "size": 242684
+        },
+        {
+          "name": "ch-2.jsonl",
+          "sha256": "b58a27ec141c8939eb76f7664b09a51dfc18cec4924264ff42082c9a15348fce",
+          "size": 310639
+        },
+        {
+          "name": "ch-3.jsonl",
+          "sha256": "fabbaf6c671204b60c5c65764c5979ffdf84a82d2b090dcb264c3685c6da9cd0",
+          "size": 362755
+        },
+        {
+          "name": "ch-4.jsonl",
+          "sha256": "da4fe52b8f98a15ea88c96aa42b48c7d22fa31d2b34b7cdd9ee94ba3ffa08fe9",
+          "size": 545523
         },
         {
           "name": "glossary.json",
-          "sha256": "65ad367082d8fe6a2d9decaa89de78c381ba923ccc70f6091d4d48d47eb23972",
-          "size": 5943
+          "sha256": "a0c013b7583ceac4441d31c2cea1310eb81571bc80640c9c5d3f0d7d7f939bb9",
+          "size": 15932
         },
         {
           "name": "pack.json",
-          "sha256": "0837f9d192609636ea3b3a803dff90d109bd6bda799fd5bb4941e56284ce9a69",
-          "size": 1507
+          "sha256": "60bc977b55a87acde49a41cf1edf3378ef53688f68e9225b173cb051733e34ce",
+          "size": 5951
         }
       ]
     }
