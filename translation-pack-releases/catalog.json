@@ -4,11 +4,11 @@
     {
       "id": "reverse-1999",
       "name": "Reverse: 1999",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "exe": "reverse1999.exe",
       "source_lang": "en",
-      "url": "https://raw.githubusercontent.com/intception-app/translation-packs/main/translation-pack-releases/reverse-1999-1.1.1.zip",
-      "size_bytes": 672010,
+      "url": "https://raw.githubusercontent.com/intception-app/translation-packs/main/translation-pack-releases/reverse-1999-1.1.2.zip",
+      "size_bytes": 670820,
       "files": [
         {
           "name": "ch-0.jsonl",
@@ -22,13 +22,13 @@
         },
         {
           "name": "ch-14.jsonl",
-          "sha256": "0278c3a31f74d4d3d8e0c56be9374f143436116a330d322ca913e286e400e68d",
-          "size": 956810
+          "sha256": "4b521bccbfee7a9bd935ac377a216311e123483399407b0b6fa87b3273b8e187",
+          "size": 930354
         },
         {
           "name": "ch-14sp.jsonl",
-          "sha256": "2185c02468e2ec128b8b4bde30feace0ac95ed2041a0833606428d1cb5e9b2cb",
-          "size": 242684
+          "sha256": "442c39814137134fbd4e1d6f63c64297626d076f13625702df7f1df2da81e8d3",
+          "size": 242687
         },
         {
           "name": "ch-2.jsonl",
@@ -47,12 +47,12 @@
         },
         {
           "name": "glossary.json",
-          "sha256": "1d08046e4a1df23b5f83a2ec07be5cd26eed876d9c23577e525753cba9585f66",
-          "size": 15929
+          "sha256": "2ff3a1decea7f65eb1390a12faf0d35e65c27341d4ef96d59c1891221e13522b",
+          "size": 15938
         },
         {
           "name": "pack.json",
-          "sha256": "c9ef23ad4be831e77d25b7a9d27f4e82573d3393683318ec7e09502552a5291b",
+          "sha256": "f803924ff394a1c8b06c54bb995437353d175f2f2d74a1db308c3fe08e948184",
           "size": 5951
         }
       ]
