@@ -5,13 +5,14 @@
 // en/th/speaker/type/part; Ctrl+S writes every dirty chapter back to its
 // JSONL file (temp file + rename beside the target).
 //   node proof_pack.mjs <pack-folder> [--port N] [--lm http://127.0.0.1:1234/v1]
-// GETs never write. A save touches only <stem>.jsonl, glossary.json or
-// pack.json inside the pack folder, each replaced atomically via its own
-// .<name>.tmp for a few milliseconds; a summary save rewrites the sidecar
-// the same way. A chapter save tolerates lines whose
+// GETs never write. A save touches only <stem>.jsonl, glossary.json,
+// pack.json or proof.json inside the pack folder, each replaced atomically
+// via its own .<name>.tmp for a few milliseconds; a summary save rewrites
+// the notes the same way. A chapter save tolerates lines whose
 // th is empty or missing (a mid-fill chapter saves); the build validator
-// still refuses them at publish. The LM sidecar <pack-folder>.proof.json
-// and its tmp live BESIDE the pack folder, never inside it.
+// still refuses them at publish. The LM notes are proof.json inside the
+// pack folder and publish_pack.mjs excludes it from every zip; an older
+// <pack-folder>.proof.json beside the folder is renamed in at startup.
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -119,7 +120,16 @@ for (const c of chapters) console.log(`  ${c.stem.padEnd(20)} ${c.lines.length} 
 
 // ---- LM Studio ----
 const LM_DEFAULT = "http://127.0.0.1:1234/v1";
-const SIDECAR = dirAbs + ".proof.json";
+const SIDECAR = path.join(dirAbs, "proof.json");
+// the notes used to live beside the pack folder; bring an old file in
+const OLD_SIDECAR = dirAbs + ".proof.json";
+if (fs.existsSync(OLD_SIDECAR)) {
+  if (fs.existsSync(SIDECAR)) console.log(`notes: ${SIDECAR} kept, ${OLD_SIDECAR} left in place`);
+  else {
+    fs.renameSync(OLD_SIDECAR, SIDECAR);
+    console.log(`notes migrated: ${OLD_SIDECAR} -> ${SIDECAR}`);
+  }
+}
 const sidecar = (() => {
   if (!fs.existsSync(SIDECAR)) return { lm: {}, terms: {}, cast: {} };
   let j;
@@ -131,11 +141,7 @@ const sidecar = (() => {
   }
   return { lm: j.lm || {}, terms: j.terms || {}, cast: j.cast || {} };
 })();
-const saveSidecar = () => {
-  const tmp = SIDECAR + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(sidecar, null, 2) + "\n", "utf8");
-  fs.renameSync(tmp, SIDECAR);
-};
+const saveSidecar = () => atomicWrite("proof.json", JSON.stringify(sidecar, null, 2) + "\n");
 const lmUrl = () => lmArg || sidecar.lm.url || LM_DEFAULT;
 let modelsCache = null;
 const lmModel = () => sidecar.lm.model || (modelsCache ? modelsCache[0] : null);
@@ -244,7 +250,7 @@ const lmConfig = (raw) => {
   if (changed) saveSidecar();
   return { code: 200, obj: { ok: true, lm: { url: lmUrl(), model: sidecar.lm.model || null } } };
 };
-console.log(`lm: ${lmUrl()}${sidecar.lm.model ? ` model ${sidecar.lm.model}` : " (model unset, sidecar " + SIDECAR + ")"}`);
+console.log(`lm: ${lmUrl()}${sidecar.lm.model ? ` model ${sidecar.lm.model}` : " (model unset, notes " + SIDECAR + ")"}`);
 // translation rules are the build skill's "4. Translate" rules, for target_lang th;
 // style.genderless swaps the gender wording for the build skill's genderless rule
 const translateSystem = (genderless) => [

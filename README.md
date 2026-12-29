@@ -17,7 +17,7 @@ node scripts/proof_pack.mjs <pack-folder>
 
 The command starts a local server on 127.0.0.1:8123 (`--port` to change) and prints the URL. The index lists the chapters; each chapter opens on its own page with the parts (episodes) as tabs, rows side-by-side EN | TH with the speaker and cast gender badge, searchable, in a light or dark theme with an adjustable text size. Edit a row, press Ctrl+S, and the changed chapters are written back to their JSONL files. A save replaces the whole chapter file, and the server is the only writer. The edited files are ordinary tracked changes: commit them, and raise the pack's `version` if you publish them.
 
-With LM Studio running locally, the server also assists: a glossary page harvests candidate terms and summarizes them with the selected local model, a cast page edits `pack.json` cast genders and batch-summarizes its speakers, and each chapter row gets a one-click AI translation plus a batch fill for empty Thai rows, with its notes kept in a `<pack-folder>.proof.json` sidecar beside the pack folder.
+With LM Studio running locally, the server also assists: a glossary page harvests candidate terms and summarizes them with the selected local model, a cast page edits `pack.json` cast genders and batch-summarizes its speakers, and each chapter row gets a one-click AI translation plus a batch fill for empty Thai rows, with its notes kept in a `proof.json` file inside the pack folder. The notes travel with the pack, and the publish script never puts them in a zip.
 
 ## Publishing a pack
 
