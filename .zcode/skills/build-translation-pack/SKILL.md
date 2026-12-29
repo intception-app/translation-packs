@@ -114,6 +114,7 @@ Rules for every line:
 - Gender follows the speaker. A speaker in `cast` keeps that gender's pronouns and particles across every line. A speaker with no cast entry (including `???`) stays neutral: ฉัน, no ครับ ค่ะ คะ.
 - `style.genderless` true overrides the rule above: no ครับ ค่ะ คะ จ้า จ้ะ นะครับ นะคะ, and ฉัน for first person, never ผม หนู.
 - Keep `?`, `!`, `?!`, `!!`, `...`, `…`, `—` and quotation marks from the source, same form and same count. Drop only the statement full stop; a trailing `?` or `!` never disappears.
+- A line whose `en` is only punctuation or symbols (`...`, `...!`, `?!`, `***`, `——`) has nothing to translate: `th` is `en` copied verbatim. Never write invented words for such a line — the app matches these on form alone, and an invented sentence shows up in the overlay as dialog the game never said.
 - Keep numerals as Arabic digits. Keep acronyms and codes (SPDM, Su-02Be) in Latin letters.
 - Translate what the line does in its scene, not word by word. Idioms stay idioms (bark and bite keeps its dog).
 

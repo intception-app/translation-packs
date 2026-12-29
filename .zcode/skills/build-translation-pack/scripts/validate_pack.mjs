@@ -75,6 +75,8 @@ const speakers = new Map();
 let total = 0;
 let genderHits = 0;
 let homoglyphHits = 0;
+let symbolInvented = 0;
+const symbolRows = [];
 let dotEnd = 0;
 let tiny = 0;
 const glossaryMiss = new Map();
@@ -109,6 +111,16 @@ for (const f of files) {
       if (e.th.trim() === e.en.trim()) {
         if (untranslated.length < 8) untranslated.push(`${at} left untranslated on purpose? ${JSON.stringify(e.th)}`);
       } else err(`${at} th has no Thai: ${JSON.stringify(e.th)}`);
+    }
+    // a punctuation-only source line (bare "...", "?!", symbol soup) has nothing to
+    // translate: th must be punctuation too, never invented words — the AI likes to
+    // answer such lines with real dialog the game never said
+    if (!/[A-Za-z0-9]/.test(e.en) && e.en.trim()) {
+      const invented = hasThai(e.th) || (e.th.match(/[A-Za-z]{2,}/g) || []).some((w) => !e.en.includes(w));
+      if (invented) {
+        symbolInvented++;
+        symbolRows.push(`${at} en ${JSON.stringify(e.en)} -> th ${JSON.stringify(e.th)}`);
+      }
     }
     if (genderless && GENDERED.test(e.th)) {
       GENDERED.lastIndex = 0;
@@ -169,11 +181,16 @@ for (const l of leftover) warn(l);
 for (const u of untranslated) warn(u);
 
 // ---- report ----
+if (symbolInvented) {
+  err(`${symbolInvented} line(s) invent text for a punctuation-only source line — th must copy the symbols verbatim (see the list below)`);
+}
 console.log(`pack ${manifest.id ?? path.basename(dir)}: ${files.length} chapter file(s), ${total} lines, ${byKey.size} distinct lookup keys`);
 for (const s of summary) console.log(`  ${s.file.padEnd(20)} ${s.lines} lines`);
 console.log(`glossary: ${Object.keys(glossary).length} entries | cast: ${Object.keys(cast).length} speakers | genderless: ${genderless} | homoglyphs in en: ${homoglyphHits} | gendered lines: ${genderHits}`);
 for (const w of warnings) console.log(`  warn  ${w}`);
 for (const e of errors.slice(0, 40)) console.log(`  ERROR ${e}`);
 if (errors.length > 40) console.log(`  … and ${errors.length - 40} more errors`);
+for (const r of symbolRows.slice(0, 20)) console.log(`  invented  ${r}`);
+if (symbolRows.length > 20) console.log(`  … and ${symbolRows.length - 20} more invented-text lines`);
 console.log(errors.length ? `FAILED: ${errors.length} error(s), ${warnings.length} warning(s)` : `OK: 0 errors, ${warnings.length} warning(s)`);
 process.exit(errors.length ? 1 : 0);
