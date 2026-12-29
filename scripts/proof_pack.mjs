@@ -121,13 +121,14 @@ const LM_DEFAULT = "http://127.0.0.1:1234/v1";
 const SIDECAR = dirAbs + ".proof.json";
 const sidecar = (() => {
   if (!fs.existsSync(SIDECAR)) return { lm: {}, terms: {}, cast: {} };
+  let j;
   try {
-    const j = JSON.parse(fs.readFileSync(SIDECAR, "utf8"));
-    return { lm: j.lm || {}, terms: j.terms || {}, cast: j.cast || {} };
+    j = JSON.parse(fs.readFileSync(SIDECAR, "utf8"));
   } catch (e) {
-    console.error(`sidecar ${SIDECAR} does not parse, starting empty: ${e.message}`);
-    return { lm: {}, terms: {}, cast: {} };
+    console.error(`sidecar ${SIDECAR} does not parse: ${e.message}`);
+    process.exit(1);
   }
+  return { lm: j.lm || {}, terms: j.terms || {}, cast: j.cast || {} };
 })();
 const saveSidecar = () => {
   const tmp = SIDECAR + ".tmp";

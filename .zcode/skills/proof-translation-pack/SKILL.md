@@ -31,7 +31,7 @@ With LM Studio running locally (OpenAI-compatible server, default `http://127.0.
 
 ## Rules
 
-- While a proof session is open, the server is the only writer for that pack folder. Never hand-edit a chapter JSONL in parallel. Last save wins.
+- While a proof session is open, the server is the only writer for that pack folder. Never hand-edit a chapter JSONL in parallel. Last save wins. The server also owns the sidecar `<pack-folder>.proof.json` while it runs; hand-editing it means restarting the server afterwards.
 - The only files the server leaves in the pack folder are the transient `.<stem>.jsonl.tmp`, `.glossary.json.tmp` and `.pack.json.tmp` during an atomic save. Anything else appearing there is a bug. The LM sidecar `<pack-folder>.proof.json` and its tmp live beside the pack folder, never inside it.
 - Saved changes are ordinary tracked changes. Commit them, and raise `version` in `pack.json` before publishing (README, "Publishing a pack"; the build contract is the sibling `build-translation-pack` skill in this repository).
 - The page re-reads the pack from disk on every reload, so `pack.json` edits (cast, titles) show after a browser reload. Adding or removing a chapter file needs a server restart, because the chapter list is fixed at startup.
