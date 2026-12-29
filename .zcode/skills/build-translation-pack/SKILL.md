@@ -126,7 +126,7 @@ node .zcode/skills/build-translation-pack/scripts/validate_pack.mjs <pack-folder
 
 Fix every error by retranslating the listed lines. Clear every glossary and cast warning the same way, or explain in the report why it stays. The other warnings stay in the report for the user.
 
-For a human proofread, run the proof server from this repository's root: `node scripts/proof_pack.mjs <pack-folder>` serves a local page with every line side-by-side EN | TH with speaker and cast badge, grouped game → chapter → part, searchable. Edit a row, then Ctrl+S writes the changed chapters back to their JSONL files.
+For a human proofread, run the proof server from this repository's root: `node scripts/proof_pack.mjs <pack-folder>` serves an index of chapters, each chapter its own page with parts as tabs, rows side-by-side EN | TH with speaker and cast badge, searchable. Edit a row, then Ctrl+S writes the changed chapters back to their JSONL files.
 
 ### 6. Report
 

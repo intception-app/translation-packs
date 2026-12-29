@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Proofread and fix a Langception Translation Pack over a local HTTP server:
-// every JSONL line as side-by-side EN | TH, grouped pack > chapter > part.
-// Click a line to edit en/th/speaker/type/part; Ctrl+S writes every dirty
-// chapter back to its JSONL file (temp file + rename beside the target).
+// an index of chapters, each chapter its own page (one tab per part),
+// every JSONL line as side-by-side EN | TH. Click a line to edit
+// en/th/speaker/type/part; Ctrl+S writes every dirty chapter back to its
+// JSONL file (temp file + rename beside the target).
 //   node proof_pack.mjs <pack-folder> [--port N]
 // GETs never write. A save touches only <stem>.jsonl, via .<stem>.jsonl.tmp
 // in the pack folder for a few milliseconds.
@@ -39,35 +40,54 @@ if (!files.length) {
 const stems = new Set(files.map((f) => f.replace(/\.jsonl$/, "")));
 
 // re-read on every GET so a reload always shows what is on disk
-const loadPack = () => {
+const readManifest = () => {
   const manifestPath = path.join(dirAbs, "pack.json");
   if (!fs.existsSync(manifestPath)) throw new Error("pack.json is missing");
-  let manifest;
   try {
-    manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    return JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   } catch (e) {
     throw new Error(`pack.json does not parse: ${e.message}`);
   }
-  const chapters = [];
-  let total = 0;
-  for (const f of files) {
+};
+const chapterMeta = (manifest, stem) => ((manifest.chapters && manifest.chapters[stem]) || {});
+const chapterLines = (stem) => {
+  const lines = [];
+  fs.readFileSync(path.join(dirAbs, `${stem}.jsonl`), "utf8").split(/\r?\n/).forEach((line, idx) => {
+    if (!line.trim()) return;
+    let e;
+    try {
+      e = JSON.parse(line);
+    } catch (x) {
+      throw new Error(`${stem}.jsonl:${idx + 1} does not parse: ${x.message}`);
+    }
+    lines.push(e);
+  });
+  return lines;
+};
+const loadPack = () => {
+  const manifest = readManifest();
+  const chapters = files.map((f) => {
     const stem = f.replace(/\.jsonl$/, "");
-    const meta = (manifest.chapters && manifest.chapters[stem]) || {};
-    const lines = [];
-    fs.readFileSync(path.join(dirAbs, f), "utf8").split(/\r?\n/).forEach((line, idx) => {
-      if (!line.trim()) return;
-      let e;
-      try {
-        e = JSON.parse(line);
-      } catch (x) {
-        throw new Error(`${f}:${idx + 1} does not parse: ${x.message}`);
-      }
-      lines.push(e);
-      total++;
-    });
-    chapters.push({ stem, title_en: meta.title_en, title_th: meta.title_th, subtitle_en: meta.subtitle_en, subtitle_th: meta.subtitle_th, game_version: meta.game_version, lines });
-  }
-  return { manifest, chapters, total };
+    const meta = chapterMeta(manifest, stem);
+    const lines = chapterLines(stem);
+    return { stem, title_en: meta.title_en, title_th: meta.title_th, subtitle_en: meta.subtitle_en, subtitle_th: meta.subtitle_th, game_version: meta.game_version, lines };
+  });
+  return { manifest, chapters, total: chapters.reduce((a, c) => a + c.lines.length, 0) };
+};
+const loadIndex = () => {
+  const manifest = readManifest();
+  const chapters = files.map((f) => {
+    const stem = f.replace(/\.jsonl$/, "");
+    const meta = chapterMeta(manifest, stem);
+    const count = fs.readFileSync(path.join(dirAbs, f), "utf8").split(/\r?\n/).filter((s) => s.trim()).length;
+    return { stem, title_en: meta.title_en, title_th: meta.title_th, game_version: meta.game_version, count };
+  });
+  return { manifest, chapters, total: chapters.reduce((a, c) => a + c.count, 0) };
+};
+const loadChapter = (stem) => {
+  const manifest = readManifest();
+  const meta = chapterMeta(manifest, stem);
+  return { manifest, chapter: { stem, title_en: meta.title_en, title_th: meta.title_th, subtitle_en: meta.subtitle_en, subtitle_th: meta.subtitle_th, game_version: meta.game_version, lines: chapterLines(stem) } };
 };
 
 let manifest, chapters, total;
@@ -80,84 +100,192 @@ try {
 console.log(`pack ${manifest.id ?? path.basename(dirAbs)}: ${files.length} chapter file(s), ${total} lines`);
 for (const c of chapters) console.log(`  ${c.stem.padEnd(20)} ${c.lines.length} lines`);
 
+// ---- vendored Sarabun (woff2, inlined as base64 so the page stays offline) ----
+const FONT_DIR = path.join(import.meta.dirname, "fonts");
+const LATIN_RANGE = "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD";
+const THAI_RANGE = "U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC";
+const FONT_FILES = [
+  ["Sarabun-Regular-latin.woff2", "400", LATIN_RANGE],
+  ["Sarabun-Regular-thai.woff2", "400", THAI_RANGE],
+  ["Sarabun-Bold-latin.woff2", "700", LATIN_RANGE],
+  ["Sarabun-Bold-thai.woff2", "700", THAI_RANGE],
+];
+let fontCss = "";
+let fontsLoaded = 0;
+for (const [file, weight, range] of FONT_FILES) {
+  let buf;
+  try {
+    buf = fs.readFileSync(path.join(FONT_DIR, file));
+  } catch {
+    console.error(`font ${file}: not found in ${FONT_DIR}, falling back to system fonts`);
+    continue;
+  }
+  if (buf.subarray(0, 4).toString("latin1") !== "wOF2") {
+    console.error(`font ${file}: missing wOF2 magic bytes, skipped`);
+    continue;
+  }
+  fontCss += `@font-face{font-family:'Sarabun';font-style:normal;font-weight:${weight};font-display:swap;src:url(data:font/woff2;base64,${buf.toString("base64")}) format('woff2');unicode-range:${range};}`;
+  fontsLoaded++;
+}
+console.log(`fonts: ${fontsLoaded}/${FONT_FILES.length} Sarabun subsets inlined`);
+
 // ---- page ----
 const escHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const html = (manifest, chapters, total) => {
-  const blob = {
-    pack: { id: manifest.id, name: manifest.name, version: manifest.version, source_lang: manifest.source_lang, target_lang: manifest.target_lang },
-    cast: manifest.cast || {},
-    total,
-    generated: new Date().toISOString(),
-    chapters,
-  };
-  // every "<" becomes \u003C, so "</script>" inside translated text cannot break out of the tag
-  const blobJson = JSON.stringify(blob).replace(/</g, "\\u003C");
-  return `<!doctype html>
+const CSS = `${fontCss}
+:root {
+  color-scheme: light;
+  --bg: #fff; --fg: #2b2b2b; --muted: #888; --faint: #999; --fainter: #bbb;
+  --border: #e2e2e2; --border-soft: #eee; --border-row: #f2f2f2;
+  --nav-bg: #fff;
+  --surface: #fafafa; --surface-hover: #efefef;
+  --btn-border: #ddd; --btn-fg: #444;
+  --input-bg: #fff; --input-border: #ddd;
+  --row-alt: #fafafa; --row-hover: #eef4fb; --row-edit: #fdf6e3;
+  --save-bg: #eaf2fb; --save-border: #93b4d8; --save-fg: #1d4e89; --save-hover: #dce9f7;
+  --ok: #15803d; --warn: #b45309; --err: #dc2626;
+  --spk-bg: #f0f0f0; --spk-fg: #444;
+  --g-m: #6e8fb0; --g-f: #b07f9d;
+  --ty-fg: #999; --ty-border: #e3e3e3;
+  --ta-bg: #fff; --ta-border: #cbd5e1;
+  --link: #1d4e89;
+  --tab-on-bg: #eef2f7; --tab-on-border: #93b4d8; --tab-on-fg: #1d4e89;
+}
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #14171c; --fg: #d8d6d0; --muted: #8f95a1; --faint: #747b87; --fainter: #565d68;
+  --border: #2b313b; --border-soft: #242a33; --border-row: #1e232b;
+  --nav-bg: #181c22;
+  --surface: #1d222a; --surface-hover: #262c36;
+  --btn-border: #3a424e; --btn-fg: #c6cad2;
+  --input-bg: #161a20; --input-border: #3a424e;
+  --row-alt: #181c23; --row-hover: #20304a; --row-edit: #2e2a1a;
+  --save-bg: #1f3a5f; --save-border: #41628c; --save-fg: #aecdf2; --save-hover: #264a78;
+  --ok: #3fb950; --warn: #d29922; --err: #f85149;
+  --spk-bg: #272d37; --spk-fg: #c6cad2;
+  --g-m: #5d7fa5; --g-f: #a2719a;
+  --ty-fg: #8f95a1; --ty-border: #3a424e;
+  --ta-bg: #10141a; --ta-border: #3a424e;
+  --link: #8ab4f8;
+  --tab-on-bg: #262c36; --tab-on-border: #4d5a6e; --tab-on-fg: #eceae5;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { scroll-behavior: smooth; }
+body { margin: 0; font-family: 'Sarabun', 'Leelawadee UI', 'Segoe UI', Tahoma, sans-serif; font-size: var(--fs, 14px); line-height: 1.5; color: var(--fg); background: var(--bg); }
+header { padding: 1.2em 1.5em .4em; }
+h1 { margin: 0; font-size: 1.4em; }
+h1 .stem { color: var(--faint); font-weight: 400; font-size: .78em; margin-right: .5em; }
+.sub { color: var(--muted); margin: .2em 0 0; font-size: .85em; }
+.ct { color: var(--muted); margin: .12em 0 0; }
+.cv { color: var(--faint); margin: .12em 0 .4em; font-size: .82em; }
+nav { position: sticky; top: 0; z-index: 5; background: var(--nav-bg); border-bottom: 1px solid var(--border); padding: .5em 1.5em .6em; display: flex; flex-wrap: wrap; gap: .45em; align-items: center; }
+nav .grow { flex: 1 1 0; }
+nav .c { border: 1px solid var(--btn-border); background: var(--surface); border-radius: 6px; padding: .22em .55em; font: inherit; font-size: .8em; cursor: pointer; color: var(--btn-fg); text-decoration: none; }
+nav .c:hover { background: var(--surface-hover); }
+nav .c .t { color: var(--muted); max-width: 15em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
+nav .c i { font-style: normal; color: var(--faint); margin-left: .3em; font-size: .92em; }
+.fs { display: inline-flex; align-items: center; gap: .12em; }
+.fs .fsv { color: var(--muted); font-size: .8em; min-width: 1.4em; text-align: center; }
+#q { font: inherit; flex: 1 1 15em; max-width: 22em; padding: .28em .6em; border: 1px solid var(--input-border); border-radius: 6px; background: var(--input-bg); color: var(--fg); }
+#count { color: var(--muted); font-size: .8em; white-space: nowrap; }
+#savebtn { font: inherit; font-size: .8em; border: 1px solid var(--save-border); background: var(--save-bg); border-radius: 6px; padding: .22em .8em; cursor: pointer; color: var(--save-fg); }
+#savebtn:hover { background: var(--save-hover); }
+#status { font-size: .78em; color: var(--warn); white-space: nowrap; }
+#status.ok { color: var(--ok); }
+#status.err { color: var(--err); }
+#status.unsaved::before { content: "\\25CF "; }
+main { padding: 0 1.5em 4em; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(19em, 1fr)); gap: .7em; padding-top: 1.2em; }
+.card { display: flex; flex-direction: column; gap: .15em; border: 1px solid var(--border); background: var(--surface); border-radius: 8px; padding: .7em .9em; text-decoration: none; color: var(--fg); }
+.card:hover { background: var(--surface-hover); border-color: var(--btn-border); }
+.card .stem { color: var(--link); font-size: .85em; font-weight: 700; }
+.card .t-en { font-weight: 700; }
+.card .t-th { color: var(--muted); overflow-wrap: anywhere; }
+.card .cv { color: var(--faint); font-size: .8em; margin: 0; }
+.card i { font-style: normal; color: var(--muted); font-size: .78em; margin-top: .15em; }
+#tabs { display: flex; flex-wrap: wrap; gap: .4em; padding: 1em 0 .8em; border-bottom: 1px solid var(--border-soft); }
+.tab { font: inherit; font-size: .8em; border: 1px solid var(--btn-border); background: var(--surface); color: var(--btn-fg); border-radius: 6px; padding: .22em .7em; cursor: pointer; }
+.tab i { font-style: normal; color: var(--faint); margin-left: .3em; font-size: .92em; }
+.tab.on { background: var(--tab-on-bg); border-color: var(--tab-on-border); color: var(--tab-on-fg); font-weight: 700; }
+.tab.on i { color: inherit; }
+#rows { padding-top: .4em; }
+.row { display: grid; grid-template-columns: 3.2em 10.5em 1fr 1fr; gap: 0 1.1em; padding: .3em .2em; border-bottom: 1px solid var(--border-row); }
+#rows .row:nth-child(even) { background: var(--row-alt); }
+#rows .row.editing { background: var(--row-edit); }
+.idx { color: var(--fainter); font-size: .75em; text-align: right; padding-top: .3em; font-variant-numeric: tabular-nums; }
+.meta { display: flex; flex-direction: column; align-items: flex-start; gap: .28em; padding-top: .18em; min-width: 0; }
+.spk { background: var(--spk-bg); border-radius: 4px; padding: .08em .45em; font-size: .76em; color: var(--spk-fg); max-width: 100%; overflow-wrap: anywhere; }
+.g { display: inline-block; min-width: 1.1em; text-align: center; border-radius: 999px; color: #fff; font-size: .8em; padding: .02em .3em; margin-left: .3em; font-weight: 600; }
+.g-m { background: var(--g-m); }
+.g-f { background: var(--g-f); }
+.ty { font-size: .64em; text-transform: uppercase; letter-spacing: .07em; color: var(--ty-fg); border: 1px solid var(--ty-border); border-radius: 3px; padding: .06em .4em; }
+.en, .th { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.row:not(.editing) .en, .row:not(.editing) .th { cursor: pointer; }
+.row:not(.editing) .en:hover, .row:not(.editing) .th:hover { background: var(--row-hover); }
+.ecell { min-width: 0; display: flex; flex-direction: column; gap: .25em; }
+textarea { width: 100%; font: inherit; line-height: 1.45; padding: .3em .45em; border: 1px solid var(--ta-border); border-radius: 4px; background: var(--ta-bg); color: inherit; resize: vertical; min-height: 4.5em; }
+label.f { display: flex; flex-direction: column; gap: .1em; width: 100%; min-width: 0; }
+label.f span { font-size: .62em; text-transform: uppercase; letter-spacing: .07em; color: var(--faint); }
+label.f input { font: inherit; padding: .15em .4em; border: 1px solid var(--ta-border); border-radius: 4px; width: 100%; color: inherit; background: var(--ta-bg); min-width: 0; }
+.bad { border-color: var(--err) !important; outline: 1px solid var(--err); }
+.enwarn { display: none; color: var(--warn); font-size: .74em; }
+.enwarn.show { display: block; }
+.rowbtns { display: flex; gap: .4em; margin-top: .15em; }
+.rowbtns button { font: inherit; font-size: .74em; padding: .12em .7em; border-radius: 4px; border: 1px solid var(--ta-border); background: var(--surface); cursor: pointer; color: inherit; }
+.rowbtns .b-save { border-color: var(--save-border); background: var(--save-bg); color: var(--save-fg); }
+.rowbtns button:hover { background: var(--surface-hover); }
+`;
+// runs before the body renders, so a dark reader never flashes light
+const HEAD_JS = `<script>(function(){try{var t=localStorage.getItem("proof.theme");if(t==="dark")document.documentElement.dataset.theme="dark";var v=parseInt(localStorage.getItem("proof.fs"),10);if(v>=12&&v<=20)document.documentElement.style.setProperty("--fs",v+"px");}catch(e){}})();</script>`;
+const CONTROLS_JS = `(function(){
+var root=document.documentElement;
+var themebtn=document.getElementById("themebtn");
+function theme(){return root.dataset.theme==="dark"?"dark":"light";}
+function paintTheme(){themebtn.textContent="theme: "+theme();}
+themebtn.addEventListener("click",function(){
+  root.dataset.theme=theme()==="dark"?"light":"dark";
+  try{localStorage.setItem("proof.theme",root.dataset.theme);}catch(e){}
+  paintTheme();
+});
+paintTheme();
+var fs=14;
+try{var v=parseInt(localStorage.getItem("proof.fs"),10);if(v>=12&&v<=20)fs=v;}catch(e){}
+var fsval=document.getElementById("fsval");
+function paintFs(){fsval.textContent=fs;}
+function setFs(n){fs=Math.min(20,Math.max(12,n));root.style.setProperty("--fs",fs+"px");try{localStorage.setItem("proof.fs",String(fs));}catch(e){}paintFs();}
+document.getElementById("fsminus").addEventListener("click",function(){setFs(fs-1);});
+document.getElementById("fsplus").addEventListener("click",function(){setFs(fs+1);});
+paintFs();
+})();`;
+const CONTROLS_HTML = '<span class="grow"></span><span class="fs"><button class="c" id="fsminus" title="decrease font size">A&minus;</button><span class="fsv" id="fsval"></span><button class="c" id="fsplus" title="increase font size">A+</button></span><button class="c" id="themebtn" title="toggle dark theme"></button>';
+const page = (title, bodyHtml, mainJs) => `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escHtml((manifest.name || manifest.id || "pack") + " — proof")}</title>
-<style>
-* { box-sizing: border-box; }
-[hidden] { display: none !important; }
-html { scroll-behavior: smooth; }
-body { margin: 0; font: 14px/1.5 system-ui, "Segoe UI", Tahoma, sans-serif; color: #2b2b2b; background: #fff; }
-header { padding: 1.2em 1.5em .4em; }
-h1 { margin: 0; font-size: 1.4em; }
-.sub { color: #888; margin: .2em 0 0; font-size: .85em; }
-nav { position: sticky; top: 0; z-index: 5; background: #fff; border-bottom: 1px solid #e2e2e2; padding: .5em 1.5em .6em; display: flex; flex-wrap: wrap; gap: .45em; align-items: center; }
-nav .c { border: 1px solid #ddd; background: #fafafa; border-radius: 6px; padding: .22em .55em; font: inherit; font-size: .8em; cursor: pointer; color: #444; }
-nav .c:hover { background: #efefef; }
-nav .c .t { color: #888; max-width: 15em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
-nav .c i { font-style: normal; color: #aaa; margin-left: .3em; font-size: .92em; }
-nav .c.dirty::after { content: "●"; color: #d97706; margin-left: .25em; }
-#q { font: inherit; flex: 1 1 15em; max-width: 22em; padding: .28em .6em; border: 1px solid #ddd; border-radius: 6px; }
-#count { color: #888; font-size: .8em; white-space: nowrap; }
-#savebtn { font: inherit; font-size: .8em; border: 1px solid #93b4d8; background: #eaf2fb; border-radius: 6px; padding: .22em .8em; cursor: pointer; color: #1d4e89; }
-#savebtn:hover { background: #dce9f7; }
-#status { font-size: .78em; color: #b45309; white-space: nowrap; }
-#status.ok { color: #15803d; }
-#status.err { color: #dc2626; }
-main { padding: 0 1.5em 4em; }
-.ch { border-top: 1px solid #e2e2e2; margin-top: 1.6em; padding-top: .7em; scroll-margin-top: 4.5em; }
-.ch > h2 { margin: 0; font-size: 1.12em; }
-.ch > h2 .stem { color: #999; font-weight: 400; font-size: .78em; margin-right: .5em; }
-.ct { color: #555; margin: .12em 0 0; }
-.cv { color: #999; margin: .12em 0 .4em; font-size: .82em; }
-.grp h3 { margin: 1.1em 0 .3em; font-size: .82em; color: #777; text-transform: uppercase; letter-spacing: .06em; border-bottom: 1px solid #eee; padding-bottom: .2em; }
-.row { display: grid; grid-template-columns: 3.2em 10.5em 1fr 1fr; gap: 0 1.1em; padding: .3em .2em; border-bottom: 1px solid #f2f2f2; }
-.grp .row:nth-child(even) { background: #fafafa; }
-.grp .row.editing { background: #fdf6e3; }
-.idx { color: #bbb; font-size: .75em; text-align: right; padding-top: .3em; font-variant-numeric: tabular-nums; }
-.meta { display: flex; flex-direction: column; align-items: flex-start; gap: .28em; padding-top: .18em; min-width: 0; }
-.spk { background: #f0f0f0; border-radius: 4px; padding: .08em .45em; font-size: .76em; color: #444; max-width: 100%; overflow-wrap: anywhere; }
-.g { display: inline-block; min-width: 1.1em; text-align: center; border-radius: 999px; color: #fff; font-size: .8em; padding: .02em .3em; margin-left: .3em; font-weight: 600; }
-.g-m { background: #6e8fb0; }
-.g-f { background: #b07f9d; }
-.ty { font-size: .64em; text-transform: uppercase; letter-spacing: .07em; color: #999; border: 1px solid #e3e3e3; border-radius: 3px; padding: .06em .4em; }
-.en, .th { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
-.row:not(.editing) .en, .row:not(.editing) .th { cursor: pointer; }
-.row:not(.editing) .en:hover, .row:not(.editing) .th:hover { background: #eef4fb; }
-.ecell { min-width: 0; display: flex; flex-direction: column; gap: .25em; }
-textarea { width: 100%; font: inherit; line-height: 1.45; padding: .3em .45em; border: 1px solid #cbd5e1; border-radius: 4px; background: #fff; color: inherit; resize: vertical; min-height: 4.5em; }
-label.f { display: flex; flex-direction: column; gap: .1em; width: 100%; min-width: 0; }
-label.f span { font-size: .62em; text-transform: uppercase; letter-spacing: .07em; color: #999; }
-label.f input { font: inherit; padding: .15em .4em; border: 1px solid #cbd5e1; border-radius: 4px; width: 100%; color: inherit; background: #fff; min-width: 0; }
-.bad { border-color: #dc2626 !important; outline: 1px solid #dc2626; }
-.enwarn { display: none; color: #b45309; font-size: .74em; }
-.enwarn.show { display: block; }
-.rowbtns { display: flex; gap: .4em; margin-top: .15em; }
-.rowbtns button { font: inherit; font-size: .74em; padding: .12em .7em; border-radius: 4px; border: 1px solid #cbd5e1; background: #f8fafc; cursor: pointer; color: inherit; }
-.rowbtns .b-save { border-color: #93b4d8; background: #eaf2fb; }
-.rowbtns button:hover { background: #eef2f7; }
-</style>
+<title>${escHtml(title)} — proof</title>
+<style>${CSS}</style>
+${HEAD_JS}
 </head>
 <body>
-<div id="app"></div>
-<script type="application/json" id="data">${blobJson}</script>
-<script>
+${bodyHtml}
+<script>${CONTROLS_JS}</script>
+${mainJs ? `<script>${mainJs}</script>` : ""}
+</body>
+</html>
+`;
+
+const indexPage = ({ manifest, chapters, total }) => {
+  const cards = chapters.map((c) => `<a class="card" href="/ch/${encodeURIComponent(c.stem)}"><span class="stem">${escHtml(c.stem)}</span><span class="t-en">${escHtml(c.title_en || c.stem)}</span>${c.title_th ? `<span class="t-th">${escHtml(c.title_th)}</span>` : ""}<span class="cv">${c.game_version ? "v" + escHtml(c.game_version) : ""}</span><i>${c.count} lines</i></a>`).join("");
+  const body = `<header><h1>${escHtml(manifest.name || manifest.id || "pack")}</h1><p class="sub">pack ${escHtml(manifest.id || "?")} · version ${escHtml(manifest.version || "?")} · ${total} lines · ${escHtml(manifest.source_lang || "en")} → ${escHtml(manifest.target_lang || "th")} · ${chapters.length} chapter${chapters.length === 1 ? "" : "s"}</p></header>
+<nav>${CONTROLS_HTML}</nav>
+<main><div class="cards">${cards}</div></main>`;
+  return page(manifest.name || manifest.id || "pack", body, null);
+};
+
+const CHAPTER_JS = `
 const DATA = JSON.parse(document.getElementById("data").textContent);
+const CH = DATA.chapters[0];
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const haystack = (l) => ((l.en || "") + "\\n" + (l.th || "") + "\\n" + (l.speaker || "")).toLowerCase();
 const metaHtml = (l) => {
@@ -169,69 +297,55 @@ const metaHtml = (l) => {
   if (l.type && l.type !== "dialog") meta += '<span class="ty">' + esc(l.type) + '</span>';
   return meta;
 };
-const rowHtml = (ci, li, l) => '<div class="row" data-ch="' + ci + '" data-li="' + li + '" data-s="' + esc(haystack(l)) + '"><span class="idx">' + (li + 1) + '</span><span class="meta">' + metaHtml(l) + '</span><p class="en" title="click to edit">' + esc(l.en) + '</p><p class="th" title="click to edit">' + esc(l.th) + '</p></div>';
-const h = [];
-h.push('<header><h1>' + esc(DATA.pack.name || DATA.pack.id) + '</h1><p class="sub">pack ' + esc(DATA.pack.id || "?") + ' · version ' + esc(DATA.pack.version || "?") + ' · ' + DATA.total + ' lines · ' + esc(DATA.pack.source_lang || "en") + ' → ' + esc(DATA.pack.target_lang || "th") + ' · generated ' + esc(DATA.generated) + '</p></header>');
-h.push('<nav><input id="q" type="search" placeholder="Search EN / TH / speaker" autocomplete="off"><span id="count"></span><button id="savebtn" hidden>save</button><span id="status"></span>');
-for (const ch of DATA.chapters) h.push('<button class="c" data-t="' + esc(ch.stem) + '"><b>' + esc(ch.stem) + '</b> <span class="t">' + esc(ch.title_en || "") + '</span><i>' + ch.lines.length + '</i></button>');
-h.push('</nav><main>');
-DATA.chapters.forEach((ch, ci) => {
-  h.push('<section class="ch" id="' + esc(ch.stem) + '"><h2><span class="stem">' + esc(ch.stem) + '</span>' + esc(ch.title_en || ch.stem) + '</h2>');
-  if (ch.title_th) h.push('<p class="ct">' + esc(ch.title_th) + '</p>');
-  const cv = [];
-  if (ch.game_version) cv.push('v' + esc(ch.game_version));
-  if (ch.subtitle_en) cv.push(esc(ch.subtitle_en));
-  if (ch.subtitle_th) cv.push(esc(ch.subtitle_th));
-  if (cv.length) h.push('<p class="cv">' + cv.join(' · ') + '</p>');
-  const open = [];
-  const parts = new Map();
-  ch.lines.forEach((l, i) => {
-    if (l.part === undefined) open.push(i);
-    else {
-      if (!parts.has(l.part)) parts.set(l.part, []);
-      parts.get(l.part).push(i);
-    }
-  });
-  const rowDiv = (li) => rowHtml(ci, li, ch.lines[li]);
-  if (parts.size) {
-    if (open.length) h.push('<div class="grp" data-part=""><h3>Opening</h3>' + open.map(rowDiv).join("") + '</div>');
-    for (const p of [...parts.keys()].sort((a, b) => a - b)) h.push('<div class="grp" data-part="' + p + '"><h3>Part ' + esc(p) + '</h3>' + parts.get(p).map(rowDiv).join("") + '</div>');
-  } else {
-    h.push('<div class="grp" data-part="">' + open.map(rowDiv).join("") + '</div>');
-  }
-  h.push('</section>');
-});
-h.push('</main>');
-document.getElementById("app").innerHTML = h.join("");
+const rowHtml = (li, l) => '<div class="row" data-ch="0" data-li="' + li + '" data-s="' + esc(haystack(l)) + '"><span class="idx">' + (li + 1) + '</span><span class="meta">' + metaHtml(l) + '</span><p class="en" title="click to edit">' + esc(l.en) + '</p><p class="th" title="click to edit">' + esc(l.th) + '</p></div>';
 const q = document.getElementById("q");
 const count = document.getElementById("count");
 const savebtn = document.getElementById("savebtn");
 const status = document.getElementById("status");
-const chEls = [...document.querySelectorAll("main section.ch")];
-const btns = [...document.querySelectorAll("nav button.c")];
-const allRows = [...document.querySelectorAll("main .row")];
+const tabs = document.getElementById("tabs");
+const rows = document.getElementById("rows");
+let activeKey = null;
+function groups() {
+  const g = new Map();
+  for (let i = 0; i < CH.lines.length; i++) {
+    const l = CH.lines[i];
+    const key = l.part === undefined ? "" : String(l.part);
+    if (!g.has(key)) g.set(key, { key: key, num: l.part, idxs: [] });
+    g.get(key).idxs.push(i);
+  }
+  return [...g.values()].sort((a, b) => (a.key === "" ? -1 : b.key === "" ? 1 : a.num - b.num));
+}
+function renderTabs() {
+  const gs = groups();
+  if (activeKey === null || !gs.some((x) => x.key === activeKey)) activeKey = gs.length ? gs[0].key : null;
+  tabs.innerHTML = gs.map((g) => '<button class="tab' + (g.key === activeKey ? " on" : "") + '" data-k="' + esc(g.key) + '">' + (g.key === "" ? "Opening" : "Part " + esc(g.key)) + " <i>" + g.idxs.length + "</i></button>").join("");
+}
+function renderRows() {
+  const g = groups().find((x) => x.key === activeKey);
+  rows.innerHTML = g ? g.idxs.map((li) => rowHtml(li, CH.lines[li])).join("") : "";
+}
 function runSearch() {
   const s = q.value.trim().toLowerCase();
-  let hits = 0;
-  chEls.forEach((ch, ci) => {
-    let c = 0;
-    for (const r of ch.querySelectorAll(".row")) {
-      const m = !s || r.dataset.s.indexOf(s) >= 0;
-      r.hidden = !m;
-      if (m) c++;
-    }
-    hits += c;
-    if (btns[ci]) btns[ci].querySelector("i").textContent = c;
-    for (const grp of ch.querySelectorAll(".grp")) grp.hidden = !grp.querySelector(".row:not([hidden])");
-    ch.hidden = c === 0;
-  });
-  count.textContent = s ? hits + " / " + allRows.length + " lines" : allRows.length + " lines";
+  let hits = 0, total = 0;
+  for (const r of rows.querySelectorAll(".row")) {
+    total++;
+    const m = !s || r.dataset.s.indexOf(s) >= 0;
+    r.hidden = !m;
+    if (m) hits++;
+  }
+  count.textContent = s ? hits + " / " + total + " lines" : total + " lines";
 }
-q.addEventListener("input", runSearch);
-for (const b of btns) b.addEventListener("click", () => {
-  const t = document.getElementById(b.getAttribute("data-t"));
-  if (t) t.scrollIntoView();
+tabs.addEventListener("click", (e) => {
+  const b = e.target.closest(".tab");
+  if (!b || b.dataset.k === activeKey) return;
+  activeKey = b.dataset.k;
+  renderTabs();
+  renderRows();
+  runSearch();
 });
+q.addEventListener("input", runSearch);
+renderTabs();
+renderRows();
 runSearch();
 
 // ---- editing ----
@@ -242,11 +356,11 @@ let saving = false;
 function updateDirtyUi() {
   clearTimeout(toastTimer);
   status.className = "";
-  for (const b of btns) b.classList.toggle("dirty", dirty.has(b.dataset.t));
   savebtn.hidden = !dirty.size;
   let n = 0;
   for (const v of dirty.values()) n += v;
   status.textContent = n ? "unsaved " + n + " change" + (n === 1 ? "" : "s") + " in " + dirty.size + " chapter" + (dirty.size === 1 ? "" : "s") : "";
+  status.classList.toggle("unsaved", n > 0);
 }
 function toast(msg, cls) {
   clearTimeout(toastTimer);
@@ -259,14 +373,14 @@ function markDirty(stem) {
   updateDirtyUi();
 }
 function renderRow(row) {
-  const ci = +row.dataset.ch, li = +row.dataset.li;
-  const l = DATA.chapters[ci].lines[li];
+  const li = +row.dataset.li;
+  const l = CH.lines[li];
   row.classList.remove("editing");
   row.dataset.s = haystack(l);
   row.innerHTML = '<span class="idx">' + (li + 1) + '</span><span class="meta">' + metaHtml(l) + '</span><p class="en" title="click to edit">' + esc(l.en) + '</p><p class="th" title="click to edit">' + esc(l.th) + '</p>';
 }
 function enterEdit(row) {
-  const l = DATA.chapters[+row.dataset.ch].lines[+row.dataset.li];
+  const l = CH.lines[+row.dataset.li];
   row.classList.add("editing");
   const origEn = l.en || "";
   row.innerHTML = '<span class="idx">' + (+row.dataset.li + 1) + '</span><span class="meta">' +
@@ -285,8 +399,8 @@ function cancelEdit(row) {
   renderRow(row);
 }
 function saveEdit(row) {
-  const ci = +row.dataset.ch, li = +row.dataset.li;
-  const ch = DATA.chapters[ci], l = ch.lines[li];
+  const li = +row.dataset.li;
+  const l = CH.lines[li];
   const enV = row.querySelector(".f-en").value;
   const thV = row.querySelector(".f-th").value;
   const spV = row.querySelector(".f-spk").value.trim();
@@ -309,35 +423,16 @@ function saveEdit(row) {
   if (spV === "") delete l.speaker; else l.speaker = spV;
   if (tyV === "") delete l.type; else l.type = tyV;
   if (part === undefined) delete l.part; else l.part = part;
-  markDirty(ch.stem);
+  markDirty(CH.stem);
   renderRow(row);
-  if (oldPart !== l.part) regroup(row, ci, l.part);
-  if (q.value) runSearch();
-}
-function regroup(row, ci, part) {
-  const section = document.getElementById(DATA.chapters[ci].stem);
-  const oldGrp = row.closest(".grp");
-  const key = part === undefined ? "" : String(part);
-  let grp = section.querySelector('.grp[data-part="' + key + '"]');
-  if (!grp) {
-    grp = document.createElement("div");
-    grp.className = "grp";
-    grp.dataset.part = key;
-    const h3 = document.createElement("h3");
-    h3.textContent = part === undefined ? "Opening" : "Part " + part;
-    grp.appendChild(h3);
-    let ref = null;
-    const np = part === undefined ? -Infinity : part;
-    for (const g of section.querySelectorAll(".grp")) {
-      const gp = g.dataset.part === "" ? -Infinity : Number(g.dataset.part);
-      if (gp > np) { ref = g; break; }
-    }
-    section.insertBefore(grp, ref);
+  if (oldPart !== l.part) {
+    const key = l.part === undefined ? "" : String(l.part);
+    if (key !== activeKey) row.remove();
+    const before = activeKey;
+    renderTabs();
+    if (activeKey !== before) renderRows();
   }
-  const plain = section.querySelector('.grp[data-part=""]');
-  if (plain && section.querySelectorAll(".grp").length > 1 && !plain.querySelector("h3")) plain.insertAdjacentHTML("afterbegin", "<h3>Opening</h3>");
-  grp.appendChild(row);
-  if (oldGrp && oldGrp !== grp && !oldGrp.querySelector(".row")) oldGrp.remove();
+  if (q.value) runSearch();
 }
 document.addEventListener("click", (e) => {
   const row = e.target.closest(".row");
@@ -387,10 +482,38 @@ window.addEventListener("beforeunload", (e) => {
     e.returnValue = "";
   }
 });
-</script>
-</body>
-</html>
 `;
+
+const chapterPage = ({ manifest, chapter }) => {
+  const i = files.indexOf(chapter.stem + ".jsonl");
+  const neighbor = (j) => {
+    if (j < 0 || j >= files.length) return null;
+    const s = files[j].replace(/\.jsonl$/, "");
+    return { stem: s, title: chapterMeta(manifest, s).title_en || s };
+  };
+  const blob = {
+    pack: { id: manifest.id, name: manifest.name, version: manifest.version, source_lang: manifest.source_lang, target_lang: manifest.target_lang },
+    cast: manifest.cast || {},
+    total: chapter.lines.length,
+    chapters: [chapter],
+    prev: neighbor(i - 1),
+    next: neighbor(i + 1),
+  };
+  // every "<" becomes \u003C, so "</script>" inside translated text cannot break out of the tag
+  const blobJson = JSON.stringify(blob).replace(/</g, "\\u003C");
+  const cv = [];
+  if (chapter.game_version) cv.push("v" + escHtml(chapter.game_version));
+  if (chapter.subtitle_en) cv.push(escHtml(chapter.subtitle_en));
+  if (chapter.subtitle_th) cv.push(escHtml(chapter.subtitle_th));
+  cv.push(chapter.lines.length + " lines");
+  const navLinks = ['<a class="c" href="/">index</a>'];
+  if (blob.prev) navLinks.push(`<a class="c" href="/ch/${encodeURIComponent(blob.prev.stem)}" title="${escHtml(blob.prev.title)}">&larr; ${escHtml(blob.prev.stem)}</a>`);
+  if (blob.next) navLinks.push(`<a class="c" href="/ch/${encodeURIComponent(blob.next.stem)}" title="${escHtml(blob.next.title)}">${escHtml(blob.next.stem)} &rarr;</a>`);
+  const body = `<header><h1><span class="stem">${escHtml(chapter.stem)}</span>${escHtml(chapter.title_en || chapter.stem)}</h1>${chapter.title_th ? `<p class="ct">${escHtml(chapter.title_th)}</p>` : ""}<p class="cv">${cv.join(" · ")}</p></header>
+<nav>${navLinks.join("")}<input id="q" type="search" placeholder="Search EN / TH / speaker" autocomplete="off"><span id="count"></span><button id="savebtn" hidden>save</button><span id="status"></span>${CONTROLS_HTML}</nav>
+<main><div id="tabs"></div><div id="rows"></div></main>
+<script type="application/json" id="data">${blobJson}</script>`;
+  return page(`${chapter.stem} — ${manifest.name || manifest.id || "pack"}`, body, CHAPTER_JS);
 };
 
 // ---- save endpoint ----
@@ -429,6 +552,10 @@ const json = (res, code, obj, extra) => {
   res.writeHead(code, Object.assign({ "Content-Type": "application/json; charset=utf-8" }, extra || {}));
   res.end(JSON.stringify(obj));
 };
+const sendPage = (res, pageHtml) => {
+  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(pageHtml);
+};
 
 // ---- server ----
 const server = http.createServer((req, res) => {
@@ -438,15 +565,31 @@ const server = http.createServer((req, res) => {
   } catch {}
   if (pathname === "/") {
     if (req.method !== "GET") return json(res, 405, { ok: false, error: "method not allowed, use GET" }, { Allow: "GET" });
-    let page;
+    let pageHtml;
     try {
-      const pack = loadPack();
-      page = html(pack.manifest, pack.chapters, pack.total);
+      pageHtml = indexPage(loadIndex());
     } catch (e) {
       return json(res, 500, { ok: false, error: e.message });
     }
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-    res.end(page);
+    sendPage(res, pageHtml);
+    return;
+  }
+  if (pathname.startsWith("/ch/")) {
+    if (req.method !== "GET") return json(res, 405, { ok: false, error: "method not allowed, use GET" }, { Allow: "GET" });
+    let stem = null;
+    try {
+      stem = decodeURIComponent(pathname.slice("/ch/".length));
+    } catch {}
+    if (!stem || stem.includes("/") || stem.includes("\\") || !stems.has(stem)) {
+      return json(res, 404, { ok: false, error: "unknown chapter stem" });
+    }
+    let pageHtml;
+    try {
+      pageHtml = chapterPage(loadChapter(stem));
+    } catch (e) {
+      return json(res, 500, { ok: false, error: e.message });
+    }
+    sendPage(res, pageHtml);
     return;
   }
   if (pathname.startsWith("/save/")) {

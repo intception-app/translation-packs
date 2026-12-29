@@ -15,7 +15,7 @@ Proof or fix a pack's translations in place:
 node scripts/proof_pack.mjs <pack-folder>
 ```
 
-The command starts a local server on 127.0.0.1:8123 (`--port` to change) and prints the URL. The page shows every line as side-by-side EN | TH with the speaker and cast gender badge, grouped game → chapter → part, searchable. Edit a row, press Ctrl+S, and the changed chapters are written back to their JSONL files. A save replaces the whole chapter file, and the server is the only writer. The edited files are ordinary tracked changes: commit them, and raise the pack's `version` if you publish them.
+The command starts a local server on 127.0.0.1:8123 (`--port` to change) and prints the URL. The index lists the chapters; each chapter opens on its own page with the parts (episodes) as tabs, rows side-by-side EN | TH with the speaker and cast gender badge, searchable, in a light or dark theme with an adjustable text size. Edit a row, press Ctrl+S, and the changed chapters are written back to their JSONL files. A save replaces the whole chapter file, and the server is the only writer. The edited files are ordinary tracked changes: commit them, and raise the pack's `version` if you publish them.
 
 ## Publishing a pack
 
