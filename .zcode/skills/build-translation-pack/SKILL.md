@@ -14,6 +14,7 @@ A pack folder is the only output. The app loads it and never edits it, so every 
   pack.json          manifest, see below
   glossary.json      the pack's own Glossary: flat object, source term -> Thai. Same shape as the app's Glossary JSON export.
   <chapter>.jsonl    one screen line per line, story order. One file per chapter; the file stem is the chapter id (ch-14, ch-14sp).
+  proof.json         the proof tool's working notes (see the proof-translation-pack skill). Lives inside the folder, never published; publish_pack.mjs excludes it.
 ```
 
 `pack.json`:

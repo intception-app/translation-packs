@@ -62,12 +62,15 @@ else if (!VERSION.test(version)) err(`pack.json version "${version}" is not X.Y.
 for (const k of ["exe", "source_lang"]) if (manifest[k] != null && typeof manifest[k] !== "string") err(`pack.json "${k}" is not text`);
 
 // ---- 3. the zip ----
-const files = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-for (const f of files) {
+const scanned = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+for (const f of scanned) {
   // the installer writes each pinned name into one directory and refuses the rest
   if (!f.isFile()) err(`"${f.name}" is not a file. A pack folder is flat.`);
   else if (f.name.startsWith(".") || /[\\/:]/.test(f.name)) err(`"${f.name}" cannot be installed: no leading "." and no "/", "\\" or ":" in a file name`);
 }
+// proof.json is the proof tool's working notes; it travels with the folder and never enters a zip
+const excludedNotes = scanned.some((f) => f.name === "proof.json" && f.isFile());
+const files = scanned.filter((f) => !(f.name === "proof.json" && f.isFile()));
 if (!files.some((f) => f.name === "pack.json")) err("pack.json is missing under that exact name");
 for (const e of errors) console.error(`  ERROR ${e}`);
 if (errors.length) fail(`${errors.length} error(s)`);
@@ -209,6 +212,7 @@ if (!dryRun) {
 const rel = (p) => path.relative(root, p).split(path.sep).join("/");
 const count = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 console.log(`pack ${id} ${version} "${name}": ${count(pins.length, "file")}, ${pins.reduce((n, f) => n + f.size, 0)} bytes`);
+if (excludedNotes) console.log(`  proof.json excluded: the proof tool's notes file, never published`);
 for (const f of pins) console.log(`  ${f.name.padEnd(20)} ${String(f.size).padStart(9)} bytes  ${f.sha256}`);
 console.log(`zip ${rel(zipPath)}: ${zipBytes.length} bytes`);
 console.log(`sha256 ${sha256(zipBytes)}`);
