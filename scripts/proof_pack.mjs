@@ -1089,6 +1089,17 @@ const rowHtml = (s) => '<div class="trow" data-spk="' + esc(s.name) + '"' + (s.g
   + '<span class="sumcell"><span class="sumtext">' + esc(s.sum || "") + '</span><span class="rowbtns"><button class="b-ai" title="ask LM Studio about this speaker">AI</button>' + suggHtml(s) + '</span></span>'
   + '</div>';
 rows.innerHTML = DATA.speakers.map(rowHtml).join("");
+const rowBySpk = new Map();
+for (const row of rows.querySelectorAll(".trow")) rowBySpk.set(row.dataset.spk, row);
+const aibatch = document.getElementById("aibatch");
+let sumRunning = false;
+let sumStop = false;
+function paintBatch() {
+  if (sumRunning) { aibatch.textContent = "stop AI"; return; }
+  const n = DATA.speakers.filter((s) => !(s.sum || "").trim()).length;
+  aibatch.hidden = !n;
+  aibatch.textContent = "summarize all (" + n + ")";
+}
 function suggest(row, g) {
   const sugg = row.querySelector(".sugg");
   if (g !== "m" && g !== "f" || row.querySelector(".gsel").value === g) { sugg.hidden = true; return; }
@@ -1096,11 +1107,43 @@ function suggest(row, g) {
   sugg.innerHTML = "AI: " + g + ' <button class="b-apply" title="set the gender select to the AI suggestion">apply</button>';
   sugg.hidden = false;
 }
-async function summarizeSpk(row) {
-  const j = await aiPost("/lm/speaker", { speaker: row.dataset.spk });
-  row.querySelector(".sumtext").textContent = j.summary;
-  suggest(row, j.gender);
+async function summarizeSpk(s) {
+  const j = await aiPost("/lm/speaker", { speaker: s.name });
+  s.sum = j.summary;
+  const row = rowBySpk.get(s.name);
+  if (row) {
+    row.querySelector(".sumtext").textContent = j.summary;
+    suggest(row, j.gender);
+  }
 }
+async function summarizeAll() {
+  if (sumRunning) { sumStop = true; return; }
+  const targets = DATA.speakers.filter((s) => !(s.sum || "").trim());
+  if (!targets.length) return;
+  sumRunning = true;
+  sumStop = false;
+  paintBatch();
+  let done = 0, failed = 0, firstErr = null;
+  for (const s of targets) {
+    if (sumStop) break;
+    status.className = "";
+    status.textContent = "AI " + done + "/" + targets.length + "…";
+    try {
+      await summarizeSpk(s);
+      done++;
+    } catch (err) {
+      failed++;
+      if (!firstErr) firstErr = err.message;
+    }
+    paintBatch();
+  }
+  sumRunning = false;
+  sumStop = false;
+  paintBatch();
+  toast("summarized " + done + (failed ? ", failed " + failed + " — first: " + firstErr.slice(0, 120) : ""), failed && !done ? "err" : "ok");
+}
+aibatch.addEventListener("click", summarizeAll);
+paintBatch();
 let dirtyN = 0;
 let toastTimer = null;
 let saving = false;
@@ -1143,10 +1186,12 @@ rows.addEventListener("click", async (e) => {
   const ai = e.target.closest(".b-ai");
   if (!ai || ai.dataset.busy) return;
   const row = ai.closest(".trow");
+  const s = DATA.speakers.find((x) => x.name === row.dataset.spk);
   ai.dataset.busy = "1";
   ai.textContent = "…";
   try {
-    await summarizeSpk(row);
+    await summarizeSpk(s);
+    paintBatch();
   } catch (err) {
     aiErr(err.message);
   }
@@ -1196,7 +1241,7 @@ const castPage = (speakers) => {
   });
   const blobJson = JSON.stringify({ speakers: rows }).replace(/</g, "\\u003C");
   const body = `<header><h1>cast — ${escHtml(packLabel())}</h1><p class="sub">${speakers.length} speaker${speakers.length === 1 ? "" : "s"} · ${Object.keys(cast).length} in pack.json cast · genders save into pack.json</p></header>
-<nav><a class="c" href="/">index</a><a class="c" href="/glossary">glossary</a>${LM_HTML}<button id="savebtn" hidden>save</button><span id="status"></span><span id="aistatus"></span>${CONTROLS_HTML}</nav>
+<nav><a class="c" href="/">index</a><a class="c" href="/glossary">glossary</a>${LM_HTML}<button class="tab" id="aibatch" hidden>summarize all</button><button id="savebtn" hidden>save</button><span id="status"></span><span id="aistatus"></span>${CONTROLS_HTML}</nav>
 <main class="cast"><div id="rows"></div></main>
 <script type="application/json" id="data">${blobJson}</script>`;
   return page(`cast — ${packLabel()}`, body, CAST_JS + LM_JS);
