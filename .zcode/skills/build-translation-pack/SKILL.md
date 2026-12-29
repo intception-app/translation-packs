@@ -113,7 +113,7 @@ Rules for every line:
 - Terms use `glossary.json` spellings exactly. A new term mid-chapter goes into `glossary.json` first.
 - Gender follows the speaker. A speaker in `cast` keeps that gender's pronouns and particles across every line. A speaker with no cast entry (including `???`) stays neutral: ฉัน, no ครับ ค่ะ คะ.
 - `style.genderless` true overrides the rule above: no ครับ ค่ะ คะ จ้า จ้ะ นะครับ นะคะ, and ฉัน for first person, never ผม หนู.
-- Keep `?`, `…`, `—` and quotation marks from the source. Drop the statement full stop and the exclamation mark.
+- Keep `?`, `!`, `?!`, `!!`, `...`, `…`, `—` and quotation marks from the source, same form and same count. Drop only the statement full stop; a trailing `?` or `!` never disappears.
 - Keep numerals as Arabic digits. Keep acronyms and codes (SPDM, Su-02Be) in Latin letters.
 - Translate what the line does in its scene, not word by word. Idioms stay idioms (bark and bite keeps its dog).
 

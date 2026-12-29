@@ -115,7 +115,7 @@ for (const f of files) {
       genderHits++;
       if (genderHits <= 5) err(`${at} gendered wording under style.genderless: ${JSON.stringify(e.th.slice(0, 60))}`);
     }
-    if (/[.!?]$/.test(e.th.trim())) dotEnd++;
+    if (/\.$/.test(e.th.trim())) dotEnd++;
     if (e.en.replace(/[^A-Za-z]/g, "").length < 3) tiny++;
     for (const w of latinWords(e.th)) if (!latinWords(e.en).includes(w) && leftover.length < 8) leftover.push(`${at} Latin word "${w}" not in en`);
     for (const [name, thai] of Object.entries(glossary)) {
@@ -163,7 +163,7 @@ const mixed = [...speakers].filter(([, s]) => s.m > 0 && s.f > 0);
 for (const [s, st] of mixed) warn(`speaker "${s}" uses male wording in ${st.m} lines and female wording in ${st.f} lines`);
 const uncast = [...speakers].filter(([s]) => !cast[s]).map(([s, st]) => `${s}(${st.lines})`);
 if (uncast.length) warn(`speakers with no entry in pack.json cast: ${uncast.slice(0, 12).join(", ")}${uncast.length > 12 ? ` … +${uncast.length - 12}` : ""}`);
-if (dotEnd) warn(`${dotEnd} Thai lines end with . ! or ?`);
+if (dotEnd) warn(`${dotEnd} Thai lines end with a statement full stop`);
 if (tiny) warn(`${tiny} English lines are under 3 letters (exact match only in the app)`);
 for (const l of leftover) warn(l);
 for (const u of untranslated) warn(u);

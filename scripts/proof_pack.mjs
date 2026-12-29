@@ -259,7 +259,7 @@ const translateSystem = (genderless) => [
     ? "Genderless style: no ครับ ค่ะ คะ จ้า จ้ะ นะครับ นะคะ anywhere; first person is ฉัน, never ผม or หนู."
     : "The speaker's gender decides the wording: a male speaker uses ผม/ครับ, a female speaker uses ฉัน/ค่ะ, and a speaker with no known gender (including ???) stays neutral: ฉัน, never ครับ ค่ะ คะ.",
   "Glossary terms use their exact Thai spelling, given in the prompt.",
-  'Keep "?", "…", "—" and quotation marks from the source. Drop the statement full stop and the exclamation mark; the output never ends with "." or "!".',
+  'Keep "?", "!", "?!", "!!", "...", "…", "—" and quotation marks from the source, same form and same count. Drop only the statement full stop; a trailing "?" or "!" never disappears and the output never ends with ".".',
   "Numerals stay Arabic digits. Acronyms and codes (SPDM, Su-02Be) stay Latin.",
   "Translate what the line does in its scene, not word by word.",
   "Output ONLY the Thai translation of the last line of the user message, on a single line. No quotes, no speaker name, no brackets, no labels, no explanation.",
@@ -268,6 +268,7 @@ const translateTitleSystem = [
   "You translate one title card of a game script from English into Thai.",
   "Translate the title as a title: concise, a single line, no politeness particles (ครับ ค่ะ คะ จ้า จ้ะ), no quotation marks.",
   "Glossary terms use their exact Thai spelling, given in the prompt.",
+  'Keep "?", "!", "?!", "!!", "...", "…", "—" and quotation marks from the source, same form and same count. Drop only the statement full stop; a trailing "?" or "!" never disappears and the output never ends with ".".',
   "Numerals stay Arabic digits. Keep \"·\" separators.",
   "Output ONLY the Thai translation of the title, on a single line. No quotes, no brackets, no labels, no explanation.",
 ].join("\n");
@@ -319,7 +320,7 @@ const cleanThai = (s) => {
     }
   }
   t = t.replace(/^(?:text|th|thai|translation|output)\s*[:：]\s*/i, "");
-  t = t.replace(/[.!]+$/, "");
+  t = t.replace(/(?<!\.)\.$/, "");
   return t.replace(/\s*\r?\n\s*/g, " ").replace(/ {2,}/g, " ").trim();
 };
 
