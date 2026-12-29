@@ -169,8 +169,8 @@ const lmChat = async (messages) => {
   }
   return out;
 };
-const TERM_SYSTEM = "You help translate a game script into Thai. Given one term and example lines from the game's English script, describe what the term is in this game (a character, place, item, faction, creature, concept). Answer in Thai only: 1-2 sentences, no quotes, no preamble.";
-const SPEAKER_SYSTEM = 'You help translate a game script into Thai. Given a character\'s own lines and lines that mention them, judge their personality and gender. Answer with strict JSON only, no markdown fences: {"summary": "...", "gender": "m" or "f" or null}. The "summary" value MUST be in Thai, 1-2 sentences describing the character. gender is the character\'s gender as far as the lines show; null when unclear.';
+const TERM_SYSTEM = "You help analyze game terminology for translating a game script into Thai. Given one term and example lines from the game's English script, clearly identify what it is (e.g., character, place, item, faction, creature, skill, or concept) and summarize its meaning, function, or role within the game based on the context. Answer in English only: 1-2 clear sentences, no quotes, no preamble.";
+const SPEAKER_SYSTEM = 'You help analyze characters for translating a game script into Thai. Given a character\'s own lines and lines that mention them, analyze their personality, gender, and speaking style (tone, formality, emotional traits, and notable speech patterns) to guide natural Thai dialogue translation. Answer with strict JSON only, no markdown fences: {"summary": "...", "gender": "m" or "f" or null}. The "summary" value MUST be in English, 2-3 clear sentences describing the character\'s traits and how they speak. gender is the character\'s gender as far as the lines show; null when unclear.';
 const lmTerm = async (body) => {
   const term = body && body.term;
   if (typeof term !== "string" || !term.trim()) return { code: 400, obj: { ok: false, error: "term must be a non-empty string" } };
