@@ -116,7 +116,7 @@ try {
 console.log(`pack ${manifest.id ?? path.basename(dirAbs)}: ${files.length} chapter file(s), ${total} lines`);
 for (const c of chapters) console.log(`  ${c.stem.padEnd(20)} ${c.lines.length} lines`);
 
-// ---- LM Studio (sidecar lives beside the pack folder, never inside it) ----
+// ---- LM Studio ----
 const LM_DEFAULT = "http://127.0.0.1:1234/v1";
 const SIDECAR = dirAbs + ".proof.json";
 const sidecar = (() => {
@@ -308,9 +308,6 @@ const readGlossary = () => {
 const STOP = new Set("i the a an and but or if so he she it they we you what who when where why how yes no okay ok chapter part episode".split(" "));
 const TOKEN = /(?:[A-Z][A-Za-z0-9]*(?:[-'’][A-Za-z0-9]+)*)/g;
 const LOWER_TOKEN = /(?:[a-z][A-Za-z0-9]*(?:[-'’][A-Za-z0-9]+)*)/g;
-// terms that are always capitalized in the script, plus adjacent-capitalized
-// bigrams seen twice or more; existing glossary.json keys first, then new
-// candidates by count desc
 const glossaryEntries = () => {
   const glossary = readGlossary();
   const counts = new Map();
@@ -508,7 +505,8 @@ main.cast .trow { grid-template-columns: minmax(10em, 15em) 3.5em 5em minmax(12e
 `;
 // runs before the body renders, so a dark reader never flashes light
 const HEAD_JS = `<script>(function(){try{var t=localStorage.getItem("proof.theme");if(t==="dark")document.documentElement.dataset.theme="dark";var v=parseInt(localStorage.getItem("proof.fs"),10);if(v>=12&&v<=20)document.documentElement.style.setProperty("--fs",v+"px");}catch(e){}})();</script>`;
-const CONTROLS_JS = `(function(){
+const CONTROLS_JS = `const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+(function(){
 var root=document.documentElement;
 var themebtn=document.getElementById("themebtn");
 function theme(){return root.dataset.theme==="dark"?"dark":"light";}
@@ -529,7 +527,7 @@ document.getElementById("fsplus").addEventListener("click",function(){setFs(fs+1
 paintFs();
 })();`;
 const CONTROLS_HTML = '<span class="grow"></span><span class="fs"><button class="c" id="fsminus" title="decrease font size">A&minus;</button><span class="fsv" id="fsval"></span><button class="c" id="fsplus" title="increase font size">A+</button></span><button class="c" id="themebtn" title="toggle dark theme"></button>';
-// shared LM Studio control block for the AI pages; needs esc() from the page blob and goes last in mainJs
+// shared LM Studio control block for the AI pages
 const LM_HTML = '<span class="pill" id="pill" title="checking LM Studio"><span class="dot" id="pilldot"></span>LM Studio</span><select id="lmmodel" title="model for AI assists"></select>';
 const LM_JS = `
 var pillDot = document.getElementById("pilldot");
@@ -599,7 +597,6 @@ const indexPage = ({ manifest, chapters, total }) => {
 const CHAPTER_JS = `
 const DATA = JSON.parse(document.getElementById("data").textContent);
 const CH = DATA.chapters[0];
-const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const haystack = (l) => ((l.en || "") + "\\n" + (l.th || "") + "\\n" + (l.speaker || "")).toLowerCase();
 const metaHtml = (l) => {
   let meta = "";
@@ -906,7 +903,6 @@ const packLabel = () => {
 
 const GLOSSARY_JS = `
 const DATA = JSON.parse(document.getElementById("data").textContent);
-const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const rows = document.getElementById("rows");
 const q = document.getElementById("q");
 const count = document.getElementById("count");
@@ -1068,7 +1064,6 @@ const glossaryPage = (entries) => {
 
 const CAST_JS = `
 const DATA = JSON.parse(document.getElementById("data").textContent);
-const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const rows = document.getElementById("rows");
 const savebtn = document.getElementById("savebtn");
 const status = document.getElementById("status");
@@ -1083,8 +1078,6 @@ const rowHtml = (s) => '<div class="trow" data-spk="' + esc(s.name) + '"' + (s.g
   + '<span class="sumcell"><span class="sumtext">' + esc(s.sum || "") + '</span><span class="rowbtns"><button class="b-ai" title="ask LM Studio about this speaker">AI</button>' + suggHtml(s) + '</span></span>'
   + '</div>';
 rows.innerHTML = DATA.speakers.map(rowHtml).join("");
-const rowBySpk = new Map();
-for (const row of rows.querySelectorAll(".trow")) rowBySpk.set(row.dataset.spk, row);
 function suggest(row, g) {
   const sugg = row.querySelector(".sugg");
   if (g !== "m" && g !== "f" || row.querySelector(".gsel").value === g) { sugg.hidden = true; return; }
@@ -1221,12 +1214,9 @@ const saveChapter = (stem, raw) => {
     if (p) return { code: 400, obj: { ok: false, error: p } };
   }
   const data = lines.map((l) => JSON.stringify(l)).join("\n") + "\n";
-  const tmp = path.join(dirAbs, `.${stem}.jsonl.tmp`);
   try {
-    fs.writeFileSync(tmp, data, "utf8");
-    fs.renameSync(tmp, path.join(dirAbs, `${stem}.jsonl`));
+    atomicWrite(stem + ".jsonl", data);
   } catch (e) {
-    try { fs.rmSync(tmp, { force: true }); } catch {}
     return { code: 500, obj: { ok: false, error: `writing ${stem}.jsonl failed: ${e.message}` } };
   }
   return { code: 200, obj: { ok: true, lines: lines.length, bytes: Buffer.byteLength(data, "utf8") } };
