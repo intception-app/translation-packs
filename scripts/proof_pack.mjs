@@ -4,10 +4,11 @@
 // every JSONL line as side-by-side EN | TH. Click a line to edit
 // en/th/speaker/type/part; Ctrl+S writes every dirty chapter back to its
 // JSONL file (temp file + rename beside the target).
-//   node proof_pack.mjs <pack-folder> [--port N]
+//   node proof_pack.mjs <pack-folder> [--port N] [--lm http://127.0.0.1:1234/v1]
 // GETs never write. A save touches only <stem>.jsonl, glossary.json or
 // pack.json inside the pack folder, each replaced atomically via its own
-// .<name>.tmp for a few milliseconds.
+// .<name>.tmp for a few milliseconds. The LM sidecar <pack-folder>.proof.json
+// and its tmp live BESIDE the pack folder, never inside it.
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -21,14 +22,26 @@ const usage = () => {
 const argv = process.argv.slice(2);
 const dir = argv[0];
 let portArg = null;
-for (let i = 1; i < argv.length; i++) if (argv[i] === "--port") portArg = argv[++i];
-if (!dir || (argv.includes("--port") && !portArg)) usage();
+let lmArg = null;
+for (let i = 1; i < argv.length; i++) {
+  if (argv[i] === "--port") portArg = argv[++i];
+  else if (argv[i] === "--lm") lmArg = argv[++i];
+}
+if (!dir || (argv.includes("--port") && !portArg) || (argv.includes("--lm") && !lmArg)) usage();
 const port = portArg === null ? 8123 : Number(portArg);
 if (!Number.isInteger(port) || port < 1 || port > 65535) usage();
 const dirAbs = path.resolve(dir);
 if (!fs.existsSync(dirAbs) || !fs.statSync(dirAbs).isDirectory()) {
   console.error(`not a folder: ${dirAbs}`);
   process.exit(1);
+}
+if (lmArg !== null) {
+  let u;
+  try { u = new URL(lmArg); } catch {}
+  if (!u || (u.protocol !== "http:" && u.protocol !== "https:")) {
+    console.error(`--lm must be an http(s) base URL, got: ${lmArg}`);
+    process.exit(1);
+  }
 }
 
 // ---- chapters ----
@@ -101,6 +114,125 @@ try {
 console.log(`pack ${manifest.id ?? path.basename(dirAbs)}: ${files.length} chapter file(s), ${total} lines`);
 for (const c of chapters) console.log(`  ${c.stem.padEnd(20)} ${c.lines.length} lines`);
 
+// ---- LM Studio (sidecar lives beside the pack folder, never inside it) ----
+const LM_DEFAULT = "http://127.0.0.1:1234/v1";
+const SIDECAR = dirAbs + ".proof.json";
+const sidecar = (() => {
+  if (!fs.existsSync(SIDECAR)) return { lm: {}, terms: {}, cast: {} };
+  try {
+    const j = JSON.parse(fs.readFileSync(SIDECAR, "utf8"));
+    return { lm: j.lm || {}, terms: j.terms || {}, cast: j.cast || {} };
+  } catch (e) {
+    console.error(`sidecar ${SIDECAR} does not parse, starting empty: ${e.message}`);
+    return { lm: {}, terms: {}, cast: {} };
+  }
+})();
+const saveSidecar = () => {
+  const tmp = SIDECAR + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(sidecar, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, SIDECAR);
+};
+const lmUrl = () => lmArg || sidecar.lm.url || LM_DEFAULT;
+let modelsCache = null;
+const lmModel = () => sidecar.lm.model || (modelsCache ? modelsCache[0] : null);
+const lmChat = async (messages) => {
+  const model = lmModel();
+  if (!model) throw new Error("no model selected: pick one in the LM Studio dropdown");
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 180000);
+  let r;
+  try {
+    r = await fetch(`${lmUrl()}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, messages, temperature: 0.2, stream: false, max_tokens: 1000 }),
+      signal: ac.signal,
+    });
+  } catch (e) {
+    throw new Error(ac.signal.aborted ? `LM Studio timeout after 180s (${lmUrl()})` : `LM Studio unreachable at ${lmUrl()}: ${e.cause && e.cause.code ? e.cause.code : e.message}`);
+  } finally {
+    clearTimeout(timer);
+  }
+  const j = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(j && j.error && j.error.message ? j.error.message : `LM Studio returned HTTP ${r.status}`);
+  if (!j) throw new Error("LM Studio returned a non-JSON response");
+  const out = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+  if (typeof out !== "string" || !out.trim()) throw new Error("LM Studio returned an empty completion");
+  return out;
+};
+const TERM_SYSTEM = "You help translate a game script into Thai. Given one term and example lines from the game's English script, describe what the term is in this game (a character, place, item, faction, creature, concept). Answer in Thai only: 1-2 sentences, no quotes, no preamble.";
+const SPEAKER_SYSTEM = 'You help translate a game script into Thai. Given a character\'s own lines and lines that mention them, judge their personality and gender. Answer with strict JSON only, no markdown fences: {"summary": "...", "gender": "m" or "f" or null}. The "summary" value MUST be in Thai, 1-2 sentences describing the character. gender is the character\'s gender as far as the lines show; null when unclear.';
+const lmTerm = async (body) => {
+  const term = body && body.term;
+  if (typeof term !== "string" || !term.trim()) return { code: 400, obj: { ok: false, error: "term must be a non-empty string" } };
+  if (term.length > 120) return { code: 400, obj: { ok: false, error: "term is over 120 chars" } };
+  const needle = term.toLowerCase();
+  const ex = [];
+  outer: for (const c of loadPack().chapters) {
+    for (const l of c.lines) {
+      if ((l.en || "").toLowerCase().includes(needle)) {
+        ex.push(l.en);
+        if (ex.length >= 30) break outer;
+      }
+    }
+  }
+  const user = [`Game: ${packLabel()}`, `Term: ${term}`, "", ex.length ? `English lines that mention it (first ${ex.length}):` : "No example lines mention it in this pack.", ...ex.map((s, i) => `${i + 1}. ${s}`), "", `In 1-2 sentences of Thai, what is "${term}" in this game?`].join("\n");
+  const summary = (await lmChat([{ role: "system", content: TERM_SYSTEM }, { role: "user", content: user }])).trim();
+  sidecar.terms[term] = { summary };
+  saveSidecar();
+  return { code: 200, obj: { ok: true, summary } };
+};
+const parseSpeakerJson = (reply) => {
+  const a = reply.indexOf("{");
+  const b = reply.lastIndexOf("}");
+  if (a < 0 || b <= a) return null;
+  let j;
+  try {
+    j = JSON.parse(reply.slice(a, b + 1));
+  } catch {
+    return null;
+  }
+  if (!j || typeof j.summary !== "string" || !j.summary.trim() || !(j.gender === "m" || j.gender === "f" || j.gender === null)) return null;
+  return { summary: j.summary.trim(), gender: j.gender };
+};
+const lmSpeaker = async (body) => {
+  const speaker = body && body.speaker;
+  if (typeof speaker !== "string" || !speaker.trim()) return { code: 400, obj: { ok: false, error: "speaker must be a non-empty string" } };
+  if (speaker.length > 120) return { code: 400, obj: { ok: false, error: "speaker is over 120 chars" } };
+  const lines = loadPack().chapters.flatMap((c) => c.lines);
+  const needle = speaker.toLowerCase();
+  const spoken = lines.filter((l) => l.speaker === speaker).slice(0, 40);
+  const mentions = [];
+  for (const l of lines) {
+    if (mentions.length >= 20) break;
+    if (l.speaker !== speaker && (l.en || "").toLowerCase().includes(needle)) mentions.push(l.en);
+  }
+  const user = [`Game: ${packLabel()}`, `Speaker: ${speaker}`, "", spoken.length ? `Lines they speak (first ${spoken.length}):` : "No lines where they are the speaker.", ...spoken.map((l, i) => `${i + 1}. ${l.en}`), "", mentions.length ? `Lines that mention them (first ${mentions.length}):` : "No lines mention them.", ...mentions.map((s, i) => `${i + 1}. ${s}`), "", "Answer the JSON now."].join("\n");
+  const reply = await lmChat([{ role: "system", content: SPEAKER_SYSTEM }, { role: "user", content: user }]);
+  const parsed = parseSpeakerJson(reply);
+  if (!parsed) return { code: 502, obj: { ok: false, error: `speaker reply is not the expected JSON: ${reply}` } };
+  sidecar.cast[speaker] = parsed;
+  saveSidecar();
+  return { code: 200, obj: { ok: true, summary: parsed.summary, gender: parsed.gender } };
+};
+const lmConfig = (raw) => {
+  const body = tryParse(raw);
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return { code: 400, obj: { ok: false, error: "body must be a JSON object" } };
+  if (body.url !== undefined) {
+    let u;
+    try { u = new URL(body.url); } catch {}
+    if (!u || (u.protocol !== "http:" && u.protocol !== "https:")) return { code: 400, obj: { ok: false, error: "url must be an http(s) URL" } };
+    sidecar.lm.url = body.url;
+  }
+  if (body.model !== undefined) {
+    if (typeof body.model !== "string" || !body.model.trim()) return { code: 400, obj: { ok: false, error: "model must be a non-empty string" } };
+    sidecar.lm.model = body.model;
+  }
+  saveSidecar();
+  return { code: 200, obj: { ok: true, lm: { url: lmUrl(), model: sidecar.lm.model || null } } };
+};
+console.log(`lm: ${lmUrl()}${sidecar.lm.model ? ` model ${sidecar.lm.model}` : " (model unset, sidecar " + SIDECAR + ")"}`);
+
 // ---- glossary and cast (read fresh on every page GET) ----
 const readGlossary = () => {
   const p = path.join(dirAbs, "glossary.json");
@@ -146,10 +278,10 @@ const glossaryEntries = () => {
     if (n < 2 || bg.split(" ").some(stopped)) continue;
     cand.set(bg, n);
   }
-  const entries = Object.entries(glossary).map(([term, th]) => ({ term, th, count: cand.get(term) || 0, ex: true }));
+  const entries = Object.entries(glossary).map(([term, th]) => ({ term, th, count: cand.get(term) || 0, ex: true, sum: (sidecar.terms[term] || {}).summary || "" }));
   const seen = new Set(Object.keys(glossary));
   const rest = [...cand].filter(([t]) => !seen.has(t)).sort((a, b) => b[1] - a[1] || collator.compare(a[0], b[0]));
-  for (const [term, count] of rest) entries.push({ term, th: "", count, ex: false });
+  for (const [term, count] of rest) entries.push({ term, th: "", count, ex: false, sum: sidecar.terms[term] ? sidecar.terms[term].summary || "" : "" });
   return entries;
 };
 const speakerRows = () => {
@@ -302,6 +434,15 @@ label.f input { font: inherit; padding: .15em .4em; border: 1px solid var(--ta-b
 .trow select { font: inherit; padding: .15em .3em; border: 1px solid var(--ta-border); border-radius: 4px; background: var(--ta-bg); color: inherit; }
 .cbadge { font-size: .7em; color: var(--muted); border: 1px solid var(--ty-border); border-radius: 999px; padding: .05em .5em; font-variant-numeric: tabular-nums; justify-self: start; }
 main.cast .trow { grid-template-columns: minmax(10em, 15em) 3.5em 5em minmax(12em, 1fr); }
+.pill { display: inline-flex; align-items: center; gap: .35em; font-size: .78em; color: var(--muted); }
+.pill .dot { width: .6em; height: .6em; border-radius: 999px; background: var(--fainter); }
+.pill .dot.on { background: var(--ok); }
+#lmmodel { font: inherit; font-size: .8em; max-width: 13em; padding: .12em .3em; border: 1px solid var(--input-border); border-radius: 6px; background: var(--input-bg); color: var(--fg); }
+#aistatus { font-size: .78em; color: var(--ok); max-width: 24em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#aistatus.err { color: var(--err); }
+.sumcell { display: flex; flex-direction: column; gap: .25em; min-width: 0; }
+.sumtext { font-size: .8em; color: var(--muted); overflow-wrap: anywhere; white-space: pre-wrap; }
+.sugg { font-size: .74em; color: var(--warn); white-space: nowrap; }
 `;
 // runs before the body renders, so a dark reader never flashes light
 const HEAD_JS = `<script>(function(){try{var t=localStorage.getItem("proof.theme");if(t==="dark")document.documentElement.dataset.theme="dark";var v=parseInt(localStorage.getItem("proof.fs"),10);if(v>=12&&v<=20)document.documentElement.style.setProperty("--fs",v+"px");}catch(e){}})();</script>`;
@@ -326,6 +467,48 @@ document.getElementById("fsplus").addEventListener("click",function(){setFs(fs+1
 paintFs();
 })();`;
 const CONTROLS_HTML = '<span class="grow"></span><span class="fs"><button class="c" id="fsminus" title="decrease font size">A&minus;</button><span class="fsv" id="fsval"></span><button class="c" id="fsplus" title="increase font size">A+</button></span><button class="c" id="themebtn" title="toggle dark theme"></button>';
+// shared LM Studio control block for the AI pages; needs esc() from the page blob and goes last in mainJs
+const LM_HTML = '<span class="pill" id="pill" title="checking LM Studio"><span class="dot" id="pilldot"></span>LM Studio</span><select id="lmmodel" title="model for AI assists"></select>';
+const LM_JS = `
+var pillDot = document.getElementById("pilldot");
+var pill = document.getElementById("pill");
+var lmSel = document.getElementById("lmmodel");
+var aistatus = document.getElementById("aistatus");
+var aiTimer = null;
+function aiNote(msg, cls) {
+  clearTimeout(aiTimer);
+  aistatus.className = cls || "ok";
+  aistatus.textContent = msg;
+  aiTimer = setTimeout(function() { aistatus.textContent = ""; aistatus.className = ""; }, 8000);
+}
+function aiErr(msg) { aiNote(msg, "err"); }
+function aiPost(path, body) {
+  return fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(function(r) {
+    return r.json().catch(function() { return null; }).then(function(j) {
+      if (r.ok && j && j.ok) return j;
+      throw new Error(j && j.error ? j.error : "HTTP " + r.status);
+    });
+  });
+}
+async function lmStatus() {
+  try {
+    const j = await (await fetch("/lm/status")).json();
+    pillDot.classList.toggle("on", !!j.ok);
+    pill.title = j.ok ? j.url : (j.error || "unreachable");
+    lmSel.innerHTML = j.ok && j.models.length
+      ? j.models.map(function(m) { return '<option value="' + esc(m) + '"' + (m === j.model ? " selected" : "") + ">" + esc(m) + "</option>"; }).join("")
+      : '<option value="">' + (j.ok ? "no models" : "offline") + "</option>";
+  } catch (e) {
+    pillDot.classList.remove("on");
+    pill.title = e.message;
+    lmSel.innerHTML = '<option value="">offline</option>';
+  }
+}
+lmSel.addEventListener("change", function() {
+  aiPost("/lm/config", { model: lmSel.value }).then(function() { aiNote("model: " + lmSel.value); }, function(e) { aiErr("model: " + e.message); lmStatus(); });
+});
+lmStatus();
+`;
 const page = (title, bodyHtml, mainJs) => `<!doctype html>
 <html lang="en">
 <head>
@@ -602,13 +785,56 @@ const q = document.getElementById("q");
 const count = document.getElementById("count");
 const savebtn = document.getElementById("savebtn");
 const status = document.getElementById("status");
-const rowHtml = (e) => '<div class="trow" data-t="' + esc(e.term) + '" data-s="' + esc((e.term + " " + e.th).toLowerCase()) + '">'
+const rowHtml = (e) => '<div class="trow" data-t="' + esc(e.term) + '" data-s="' + esc((e.term + " " + e.th + " " + (e.sum || "")).toLowerCase()) + '">'
   + '<span class="term">' + esc(e.term) + '</span>'
   + '<input class="termth" value="' + esc(e.th) + '" placeholder="Thai spelling">'
   + '<span class="cbadge">' + e.count + '</span>'
-  + '<span class="rowbtns">' + (e.ex ? '<button class="b-del" title="drop this key on save">del</button>' : "") + '</span>'
+  + '<span class="sumcell"><span class="sumtext">' + esc(e.sum || "") + '</span><span class="rowbtns"><button class="b-ai" title="ask LM Studio what this term is">AI</button>' + (e.ex ? '<button class="b-del" title="drop this key on save">del</button>' : "") + '</span></span>'
   + '</div>';
 rows.innerHTML = DATA.entries.map(rowHtml).join("");
+const rowByTerm = new Map();
+for (const row of rows.querySelectorAll(".trow")) rowByTerm.set(row.dataset.t, row);
+const aibatch = document.getElementById("aibatch");
+let sumRunning = false;
+let sumStop = false;
+function paintBatch() {
+  if (sumRunning) { aibatch.textContent = "stop AI"; return; }
+  const n = DATA.entries.filter((e) => e.ex && !(e.sum || "").trim()).length;
+  aibatch.hidden = !n;
+  aibatch.textContent = "summarize all (" + n + ")";
+}
+async function summarizeTerm(e) {
+  const j = await aiPost("/lm/term", { term: e.term });
+  e.sum = j.summary;
+  const row = rowByTerm.get(e.term);
+  if (row) row.querySelector(".sumtext").textContent = j.summary;
+}
+async function summarizeAll() {
+  if (sumRunning) { sumStop = true; return; }
+  const targets = DATA.entries.filter((e) => e.ex && !(e.sum || "").trim());
+  if (!targets.length) return;
+  sumRunning = true;
+  sumStop = false;
+  paintBatch();
+  let done = 0, failed = 0;
+  for (const e of targets) {
+    if (sumStop) break;
+    status.className = "";
+    status.textContent = "AI " + done + "/" + targets.length + "…";
+    try {
+      await summarizeTerm(e);
+      done++;
+    } catch (err) {
+      failed++;
+    }
+  }
+  sumRunning = false;
+  sumStop = false;
+  paintBatch();
+  toast("summarized " + done + (failed ? ", failed " + failed : ""), failed && !done ? "err" : "ok");
+}
+aibatch.addEventListener("click", summarizeAll);
+paintBatch();
 let dirtyN = 0;
 let toastTimer = null;
 let saving = false;
@@ -635,13 +861,28 @@ function markDirty(row) {
 rows.addEventListener("input", (e) => {
   if (e.target.classList.contains("termth")) markDirty(e.target.closest(".trow"));
 });
-rows.addEventListener("click", (e) => {
+rows.addEventListener("click", async (e) => {
   const b = e.target.closest(".b-del");
-  if (!b) return;
-  const row = b.closest(".trow");
-  markDirty(row);
-  if (row.dataset.del) { delete row.dataset.del; row.classList.remove("del"); b.textContent = "del"; }
-  else { row.dataset.del = "1"; row.classList.add("del"); b.textContent = "keep"; }
+  if (b) {
+    const row = b.closest(".trow");
+    markDirty(row);
+    if (row.dataset.del) { delete row.dataset.del; row.classList.remove("del"); b.textContent = "del"; }
+    else { row.dataset.del = "1"; row.classList.add("del"); b.textContent = "keep"; }
+    return;
+  }
+  const ai = e.target.closest(".b-ai");
+  if (!ai || ai.dataset.busy) return;
+  const row = ai.closest(".trow");
+  const entry = DATA.entries.find((x) => x.term === row.dataset.t);
+  ai.dataset.busy = "1";
+  ai.textContent = "…";
+  try {
+    await summarizeTerm(entry);
+  } catch (err) {
+    aiErr(err.message);
+  }
+  delete ai.dataset.busy;
+  ai.textContent = "AI";
 });
 function runSearch() {
   const s = q.value.trim().toLowerCase();
@@ -692,10 +933,10 @@ const glossaryPage = (entries) => {
   const existingN = entries.filter((e) => e.ex).length;
   const blobJson = JSON.stringify({ entries }).replace(/</g, "\\u003C");
   const body = `<header><h1>glossary — ${escHtml(packLabel())}</h1><p class="sub">${existingN} in glossary.json · ${entries.length - existingN} new candidates from the script · save writes glossary.json</p></header>
-<nav><a class="c" href="/">index</a><a class="c" href="/cast">cast</a><input id="q" type="search" placeholder="Search term or Thai" autocomplete="off"><span id="count"></span><button id="savebtn" hidden>save</button><span id="status"></span>${CONTROLS_HTML}</nav>
+<nav><a class="c" href="/">index</a><a class="c" href="/cast">cast</a>${LM_HTML}<input id="q" type="search" placeholder="Search term or Thai" autocomplete="off"><span id="count"></span><button class="tab" id="aibatch" hidden>summarize all</button><button id="savebtn" hidden>save</button><span id="status"></span><span id="aistatus"></span>${CONTROLS_HTML}</nav>
 <main><div id="rows"></div></main>
 <script type="application/json" id="data">${blobJson}</script>`;
-  return page(`glossary — ${packLabel()}`, body, GLOSSARY_JS);
+  return page(`glossary — ${packLabel()}`, body, GLOSSARY_JS + LM_JS);
 };
 
 const CAST_JS = `
@@ -705,12 +946,30 @@ const rows = document.getElementById("rows");
 const savebtn = document.getElementById("savebtn");
 const status = document.getElementById("status");
 const gsel = (g) => '<select class="gsel"><option value=""' + (g ? "" : " selected") + '>&mdash;</option><option value="m"' + (g === "m" ? " selected" : "") + '>m</option><option value="f"' + (g === "f" ? " selected" : "") + '>f</option></select>';
+const suggHtml = (s) => (s.sg === "m" || s.sg === "f") && s.sg !== s.g
+  ? '<span class="sugg">AI: ' + s.sg + ' <button class="b-apply" title="set the gender select to the AI suggestion">apply</button></span>'
+  : '<span class="sugg" hidden></span>';
 const rowHtml = (s) => '<div class="trow" data-spk="' + esc(s.name) + '"' + (s.g ? ' data-g="' + s.g + '"' : "") + '>'
   + '<span class="spk">' + esc(s.name) + (s.g === "m" || s.g === "f" ? '<b class="g g-' + s.g + '">' + s.g + '</b>' : "") + '</span>'
   + '<span class="cbadge">' + s.count + '</span>'
   + gsel(s.g)
+  + '<span class="sumcell"><span class="sumtext">' + esc(s.sum || "") + '</span><span class="rowbtns"><button class="b-ai" title="ask LM Studio about this speaker">AI</button>' + suggHtml(s) + '</span></span>'
   + '</div>';
 rows.innerHTML = DATA.speakers.map(rowHtml).join("");
+const rowBySpk = new Map();
+for (const row of rows.querySelectorAll(".trow")) rowBySpk.set(row.dataset.spk, row);
+function suggest(row, g) {
+  const sugg = row.querySelector(".sugg");
+  if (g !== "m" && g !== "f" || row.querySelector(".gsel").value === g) { sugg.hidden = true; return; }
+  row.dataset.sg = g;
+  sugg.innerHTML = "AI: " + g + ' <button class="b-apply" title="set the gender select to the AI suggestion">apply</button>';
+  sugg.hidden = false;
+}
+async function summarizeSpk(row) {
+  const j = await aiPost("/lm/speaker", { speaker: row.dataset.spk });
+  row.querySelector(".sumtext").textContent = j.summary;
+  suggest(row, j.gender);
+}
 let dirtyN = 0;
 let toastTimer = null;
 let saving = false;
@@ -738,6 +997,31 @@ function paintBadge(row) {
   const g = row.dataset.g;
   row.querySelector(".spk").innerHTML = esc(row.dataset.spk) + (g === "m" || g === "f" ? '<b class="g g-' + g + '">' + g + '</b>' : "");
 }
+rows.addEventListener("click", async (e) => {
+  const apply = e.target.closest(".b-apply");
+  if (apply) {
+    const row = apply.closest(".trow");
+    const sel = row.querySelector(".gsel");
+    sel.value = row.dataset.sg;
+    row.dataset.g = sel.value;
+    markDirty(row);
+    paintBadge(row);
+    row.querySelector(".sugg").hidden = true;
+    return;
+  }
+  const ai = e.target.closest(".b-ai");
+  if (!ai || ai.dataset.busy) return;
+  const row = ai.closest(".trow");
+  ai.dataset.busy = "1";
+  ai.textContent = "…";
+  try {
+    await summarizeSpk(row);
+  } catch (err) {
+    aiErr(err.message);
+  }
+  delete ai.dataset.busy;
+  ai.textContent = "AI";
+});
 rows.addEventListener("change", (e) => {
   if (!e.target.classList.contains("gsel")) return;
   const row = e.target.closest(".trow");
@@ -775,13 +1059,16 @@ window.addEventListener("beforeunload", (e) => {
 
 const castPage = (speakers) => {
   const cast = readManifest().cast || {};
-  const rows = speakers.map((s) => ({ name: s.name, count: s.count, g: cast[s.name] || "" }));
+  const rows = speakers.map((s) => {
+    const note = sidecar.cast[s.name] || {};
+    return { name: s.name, count: s.count, g: cast[s.name] || "", sum: note.summary || "", sg: note.gender || "" };
+  });
   const blobJson = JSON.stringify({ speakers: rows }).replace(/</g, "\\u003C");
   const body = `<header><h1>cast — ${escHtml(packLabel())}</h1><p class="sub">${speakers.length} speaker${speakers.length === 1 ? "" : "s"} · ${Object.keys(cast).length} in pack.json cast · genders save into pack.json</p></header>
-<nav><a class="c" href="/">index</a><a class="c" href="/glossary">glossary</a><button id="savebtn" hidden>save</button><span id="status"></span>${CONTROLS_HTML}</nav>
+<nav><a class="c" href="/">index</a><a class="c" href="/glossary">glossary</a>${LM_HTML}<button id="savebtn" hidden>save</button><span id="status"></span><span id="aistatus"></span>${CONTROLS_HTML}</nav>
 <main class="cast"><div id="rows"></div></main>
 <script type="application/json" id="data">${blobJson}</script>`;
-  return page(`cast — ${packLabel()}`, body, CAST_JS);
+  return page(`cast — ${packLabel()}`, body, CAST_JS + LM_JS);
 };
 
 // ---- save endpoint ----
@@ -839,8 +1126,12 @@ const withBody = async (req, res, fn) => {
   } catch {
     return json(res, 413, { ok: false, error: "request body is over 20 MB" });
   }
-  const result = fn(raw);
-  json(res, result.code, result.obj);
+  try {
+    const result = await fn(raw);
+    json(res, result.code, result.obj);
+  } catch (e) {
+    json(res, 500, { ok: false, error: e.message });
+  }
 };
 const tryParse = (raw) => {
   try {
@@ -907,7 +1198,7 @@ const sendPage = (res, pageHtml) => {
 };
 
 // ---- server ----
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   let pathname = "/";
   try {
     pathname = new URL(req.url, "http://127.0.0.1").pathname;
@@ -961,6 +1252,46 @@ const server = http.createServer((req, res) => {
       return json(res, 500, { ok: false, error: e.message });
     }
     sendPage(res, pageHtml);
+    return;
+  }
+  if (pathname === "/lm/status") {
+    if (req.method !== "GET") return json(res, 405, { ok: false, error: "method not allowed, use GET" }, { Allow: "GET" });
+    try {
+      const r = await fetch(`${lmUrl()}/models`, { signal: AbortSignal.timeout(10000) });
+      const j = await r.json().catch(() => null);
+      if (!r.ok || !j || !Array.isArray(j.data)) throw new Error(j && j.error ? JSON.stringify(j.error) : `HTTP ${r.status}`);
+      modelsCache = j.data.map((m) => m && m.id).filter((id) => typeof id === "string" && !/embed/i.test(id));
+      json(res, 200, { ok: true, url: lmUrl(), model: lmModel(), models: modelsCache });
+    } catch (e) {
+      json(res, 200, { ok: false, url: lmUrl(), error: e.name === "TimeoutError" ? "timeout after 10s" : e.cause && e.cause.code ? e.cause.code : e.message });
+    }
+    return;
+  }
+  if (pathname === "/lm/config") {
+    if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed, use POST" }, { Allow: "POST" });
+    withBody(req, res, lmConfig);
+    return;
+  }
+  if (pathname === "/lm/term") {
+    if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed, use POST" }, { Allow: "POST" });
+    withBody(req, res, async (raw) => {
+      try {
+        return await lmTerm(tryParse(raw));
+      } catch (e) {
+        return { code: 502, obj: { ok: false, error: e.message } };
+      }
+    });
+    return;
+  }
+  if (pathname === "/lm/speaker") {
+    if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed, use POST" }, { Allow: "POST" });
+    withBody(req, res, async (raw) => {
+      try {
+        return await lmSpeaker(tryParse(raw));
+      } catch (e) {
+        return { code: 502, obj: { ok: false, error: e.message } };
+      }
+    });
     return;
   }
   if (pathname === "/save/glossary") {
