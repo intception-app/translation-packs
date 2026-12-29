@@ -260,12 +260,12 @@ const translatePrompt = (manifest, lines, li) => {
       if (x.th) parts.push(`   th: ${x.th}`);
     });
   }
-  parts.push("", "Translate the LAST line of this message into Thai. Output only the Thai:", l.en);
   const after = lines.slice(li + 1, li + 4);
   if (after.length) {
     parts.push("", "Context (after):");
     after.forEach((x, i) => parts.push(`${i + 1}. ${x.speaker || "???"}: ${x.en}`));
   }
+  parts.push("", "Translate the LAST line of this message into Thai. Output only the Thai:", l.en);
   return [
     { role: "system", content: TRANSLATE_SYSTEM },
     { role: "user", content: parts.join("\n") },
@@ -785,7 +785,7 @@ async function saveAll() {
   else toast("saved " + okN + " chapter" + (okN === 1 ? "" : "s"));
 }
 // ---- AI translate ----
-async function aiTranslateInner(li, row) {
+async function aiTranslateInner(li) {
   const j = await aiPost("/lm/translate", { stem: CH.stem, li: li });
   CH.lines[li].th = j.th;
   markDirty(CH.stem);
@@ -799,7 +799,7 @@ async function aiTranslate(row) {
   btn.dataset.busy = "1";
   btn.textContent = "…";
   try {
-    await aiTranslateInner(li, row);
+    await aiTranslateInner(li);
   } catch (e) {
     aiErr(e.message);
   }
@@ -831,7 +831,7 @@ async function runBatch() {
     const row = rows.querySelector('.row[data-li="' + li + '"]');
     try {
       if (row && row.classList.contains("editing")) throw new Error("row is being edited");
-      await aiTranslateInner(li, row);
+      await aiTranslateInner(li);
       done++;
     } catch (e) {
       failed++;
