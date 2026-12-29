@@ -5,8 +5,9 @@
 // en/th/speaker/type/part; Ctrl+S writes every dirty chapter back to its
 // JSONL file (temp file + rename beside the target).
 //   node proof_pack.mjs <pack-folder> [--port N]
-// GETs never write. A save touches only <stem>.jsonl, via .<stem>.jsonl.tmp
-// in the pack folder for a few milliseconds.
+// GETs never write. A save touches only <stem>.jsonl, glossary.json or
+// pack.json inside the pack folder, each replaced atomically via its own
+// .<name>.tmp for a few milliseconds.
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -99,6 +100,63 @@ try {
 }
 console.log(`pack ${manifest.id ?? path.basename(dirAbs)}: ${files.length} chapter file(s), ${total} lines`);
 for (const c of chapters) console.log(`  ${c.stem.padEnd(20)} ${c.lines.length} lines`);
+
+// ---- glossary and cast (read fresh on every page GET) ----
+const readGlossary = () => {
+  const p = path.join(dirAbs, "glossary.json");
+  if (!fs.existsSync(p)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(p, "utf8"));
+  } catch (e) {
+    throw new Error(`glossary.json does not parse: ${e.message}`);
+  }
+};
+const STOP = new Set("i the a an and but or if so he she it they we you what who when where why how yes no okay ok chapter part episode".split(" "));
+const TOKEN = /(?:[A-Z][A-Za-z0-9]*(?:[-'’][A-Za-z0-9]+)*)/g;
+const LOWER_TOKEN = /(?:[a-z][A-Za-z0-9]*(?:[-'’][A-Za-z0-9]+)*)/g;
+// terms that are always capitalized in the script, plus adjacent-capitalized
+// bigrams seen twice or more; existing glossary.json keys first, then new
+// candidates by count desc
+const glossaryEntries = () => {
+  const glossary = readGlossary();
+  const counts = new Map();
+  const lowers = new Map();
+  const bigrams = new Map();
+  for (const c of loadPack().chapters) {
+    for (const l of c.lines) {
+      const en = l.en || "";
+      if (!en) continue;
+      for (const m of en.matchAll(LOWER_TOKEN)) lowers.set(m[0].toLowerCase(), (lowers.get(m[0].toLowerCase()) || 0) + 1);
+      const toks = [...en.matchAll(TOKEN)];
+      for (const m of toks) counts.set(m[0], (counts.get(m[0]) || 0) + 1);
+      for (let i = 0; i + 1 < toks.length; i++) {
+        if (!/^\s*$/.test(en.slice(toks[i].index + toks[i][0].length, toks[i + 1].index))) continue;
+        const bg = toks[i][0] + " " + toks[i + 1][0];
+        bigrams.set(bg, (bigrams.get(bg) || 0) + 1);
+      }
+    }
+  }
+  const stopped = (t) => STOP.has(t.split(/['’]/)[0].toLowerCase());
+  const cand = new Map();
+  for (const [t, n] of counts) {
+    if (stopped(t) || lowers.has(t.toLowerCase())) continue;
+    cand.set(t, n);
+  }
+  for (const [bg, n] of bigrams) {
+    if (n < 2 || bg.split(" ").some(stopped)) continue;
+    cand.set(bg, n);
+  }
+  const entries = Object.entries(glossary).map(([term, th]) => ({ term, th, count: cand.get(term) || 0, ex: true }));
+  const seen = new Set(Object.keys(glossary));
+  const rest = [...cand].filter(([t]) => !seen.has(t)).sort((a, b) => b[1] - a[1] || collator.compare(a[0], b[0]));
+  for (const [term, count] of rest) entries.push({ term, th: "", count, ex: false });
+  return entries;
+};
+const speakerRows = () => {
+  const counts = new Map();
+  for (const c of loadPack().chapters) for (const l of c.lines) if (l.speaker) counts.set(l.speaker, (counts.get(l.speaker) || 0) + 1);
+  return [...counts].sort((a, b) => b[1] - a[1] || collator.compare(a[0], b[0])).map(([name, count]) => ({ name, count }));
+};
 
 // ---- vendored Sarabun (woff2, inlined as base64 so the page stays offline) ----
 const FONT_DIR = path.join(import.meta.dirname, "fonts");
@@ -234,6 +292,16 @@ label.f input { font: inherit; padding: .15em .4em; border: 1px solid var(--ta-b
 .rowbtns button { font: inherit; font-size: .74em; padding: .12em .7em; border-radius: 4px; border: 1px solid var(--ta-border); background: var(--surface); cursor: pointer; color: inherit; }
 .rowbtns .b-save { border-color: var(--save-border); background: var(--save-bg); color: var(--save-fg); }
 .rowbtns button:hover { background: var(--surface-hover); }
+.trow { display: grid; grid-template-columns: 13em minmax(10em, 1fr) 3.5em minmax(12em, 1.1fr); gap: .2em 1.1em; padding: .35em .2em; border-bottom: 1px solid var(--border-row); align-items: center; }
+#rows .trow:nth-child(even) { background: var(--row-alt); }
+#rows .trow.dirty { background: var(--row-edit); }
+#rows .trow.del { opacity: .45; }
+#rows .trow.del .term { text-decoration: line-through; }
+.trow .term { font-weight: 700; overflow-wrap: anywhere; }
+.trow .termth { font: inherit; padding: .15em .4em; border: 1px solid var(--ta-border); border-radius: 4px; width: 100%; color: inherit; background: var(--ta-bg); }
+.trow select { font: inherit; padding: .15em .3em; border: 1px solid var(--ta-border); border-radius: 4px; background: var(--ta-bg); color: inherit; }
+.cbadge { font-size: .7em; color: var(--muted); border: 1px solid var(--ty-border); border-radius: 999px; padding: .05em .5em; font-variant-numeric: tabular-nums; justify-self: start; }
+main.cast .trow { grid-template-columns: minmax(10em, 15em) 3.5em 5em minmax(12em, 1fr); }
 `;
 // runs before the body renders, so a dark reader never flashes light
 const HEAD_JS = `<script>(function(){try{var t=localStorage.getItem("proof.theme");if(t==="dark")document.documentElement.dataset.theme="dark";var v=parseInt(localStorage.getItem("proof.fs"),10);if(v>=12&&v<=20)document.documentElement.style.setProperty("--fs",v+"px");}catch(e){}})();</script>`;
@@ -278,7 +346,7 @@ ${mainJs ? `<script>${mainJs}</script>` : ""}
 const indexPage = ({ manifest, chapters, total }) => {
   const cards = chapters.map((c) => `<a class="card" href="/ch/${encodeURIComponent(c.stem)}"><span class="stem">${escHtml(c.stem)}</span><span class="t-en">${escHtml(c.title_en || c.stem)}</span>${c.title_th ? `<span class="t-th">${escHtml(c.title_th)}</span>` : ""}<span class="cv">${c.game_version ? "v" + escHtml(c.game_version) : ""}</span><i>${c.count} lines</i></a>`).join("");
   const body = `<header><h1>${escHtml(manifest.name || manifest.id || "pack")}</h1><p class="sub">pack ${escHtml(manifest.id || "?")} · version ${escHtml(manifest.version || "?")} · ${total} lines · ${escHtml(manifest.source_lang || "en")} → ${escHtml(manifest.target_lang || "th")} · ${chapters.length} chapter${chapters.length === 1 ? "" : "s"}</p></header>
-<nav>${CONTROLS_HTML}</nav>
+<nav><a class="c" href="/glossary">glossary</a><a class="c" href="/cast">cast</a>${CONTROLS_HTML}</nav>
 <main><div class="cards">${cards}</div></main>`;
   return page(manifest.name || manifest.id || "pack", body, null);
 };
@@ -509,11 +577,211 @@ const chapterPage = ({ manifest, chapter }) => {
   const navLinks = ['<a class="c" href="/">index</a>'];
   if (blob.prev) navLinks.push(`<a class="c" href="/ch/${encodeURIComponent(blob.prev.stem)}" title="${escHtml(blob.prev.title)}">&larr; ${escHtml(blob.prev.stem)}</a>`);
   if (blob.next) navLinks.push(`<a class="c" href="/ch/${encodeURIComponent(blob.next.stem)}" title="${escHtml(blob.next.title)}">${escHtml(blob.next.stem)} &rarr;</a>`);
+  navLinks.push('<a class="c" href="/glossary">glossary</a><a class="c" href="/cast">cast</a>');
   const body = `<header><h1><span class="stem">${escHtml(chapter.stem)}</span>${escHtml(chapter.title_en || chapter.stem)}</h1>${chapter.title_th ? `<p class="ct">${escHtml(chapter.title_th)}</p>` : ""}<p class="cv">${cv.join(" · ")}</p></header>
 <nav>${navLinks.join("")}<input id="q" type="search" placeholder="Search EN / TH / speaker" autocomplete="off"><span id="count"></span><button id="savebtn" hidden>save</button><span id="status"></span>${CONTROLS_HTML}</nav>
 <main><div id="tabs"></div><div id="rows"></div></main>
 <script type="application/json" id="data">${blobJson}</script>`;
   return page(`${chapter.stem} — ${manifest.name || manifest.id || "pack"}`, body, CHAPTER_JS);
+};
+
+const packLabel = () => {
+  try {
+    const m = readManifest();
+    return m.name || m.id || "pack";
+  } catch {
+    return "pack";
+  }
+};
+
+const GLOSSARY_JS = `
+const DATA = JSON.parse(document.getElementById("data").textContent);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const rows = document.getElementById("rows");
+const q = document.getElementById("q");
+const count = document.getElementById("count");
+const savebtn = document.getElementById("savebtn");
+const status = document.getElementById("status");
+const rowHtml = (e) => '<div class="trow" data-t="' + esc(e.term) + '" data-s="' + esc((e.term + " " + e.th).toLowerCase()) + '">'
+  + '<span class="term">' + esc(e.term) + '</span>'
+  + '<input class="termth" value="' + esc(e.th) + '" placeholder="Thai spelling">'
+  + '<span class="cbadge">' + e.count + '</span>'
+  + '<span class="rowbtns">' + (e.ex ? '<button class="b-del" title="drop this key on save">del</button>' : "") + '</span>'
+  + '</div>';
+rows.innerHTML = DATA.entries.map(rowHtml).join("");
+let dirtyN = 0;
+let toastTimer = null;
+let saving = false;
+function updateDirtyUi() {
+  clearTimeout(toastTimer);
+  status.className = "";
+  savebtn.hidden = !dirtyN;
+  status.textContent = dirtyN ? "unsaved " + dirtyN + " change" + (dirtyN === 1 ? "" : "s") : "";
+  status.classList.toggle("unsaved", dirtyN > 0);
+}
+function toast(msg, cls) {
+  clearTimeout(toastTimer);
+  status.className = cls || "ok";
+  status.textContent = msg;
+  toastTimer = setTimeout(updateDirtyUi, 2500);
+}
+function markDirty(row) {
+  if (row.dataset.dirty) return;
+  row.dataset.dirty = "1";
+  row.classList.add("dirty");
+  dirtyN++;
+  updateDirtyUi();
+}
+rows.addEventListener("input", (e) => {
+  if (e.target.classList.contains("termth")) markDirty(e.target.closest(".trow"));
+});
+rows.addEventListener("click", (e) => {
+  const b = e.target.closest(".b-del");
+  if (!b) return;
+  const row = b.closest(".trow");
+  markDirty(row);
+  if (row.dataset.del) { delete row.dataset.del; row.classList.remove("del"); b.textContent = "del"; }
+  else { row.dataset.del = "1"; row.classList.add("del"); b.textContent = "keep"; }
+});
+function runSearch() {
+  const s = q.value.trim().toLowerCase();
+  let hits = 0, total = 0;
+  for (const row of rows.querySelectorAll(".trow")) {
+    total++;
+    const m = !s || row.dataset.s.indexOf(s) >= 0;
+    row.hidden = !m;
+    if (m) hits++;
+  }
+  count.textContent = s ? hits + " / " + total + " terms" : total + " terms";
+}
+q.addEventListener("input", runSearch);
+runSearch();
+async function saveAll() {
+  if (saving || !dirtyN) return;
+  saving = true;
+  const out = {};
+  for (const row of rows.querySelectorAll(".trow")) {
+    if (row.dataset.del) continue;
+    const v = row.querySelector(".termth").value.trim();
+    if (v) out[row.dataset.t] = v;
+  }
+  try {
+    const r = await fetch("/save/glossary", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(out) });
+    const j = await r.json().catch(() => null);
+    if (r.ok && j && j.ok) {
+      dirtyN = 0;
+      for (const row of rows.querySelectorAll(".trow")) { delete row.dataset.dirty; row.classList.remove("dirty"); }
+      updateDirtyUi();
+      toast("saved " + j.terms + " term" + (j.terms === 1 ? "" : "s"));
+    } else toast("save failed: " + (j && j.error ? j.error : "HTTP " + r.status), "err");
+  } catch (e) {
+    toast("save failed: " + e.message, "err");
+  }
+  saving = false;
+}
+savebtn.addEventListener("click", saveAll);
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveAll(); }
+});
+window.addEventListener("beforeunload", (e) => {
+  if (dirtyN) { e.preventDefault(); e.returnValue = ""; }
+});
+`;
+
+const glossaryPage = (entries) => {
+  const existingN = entries.filter((e) => e.ex).length;
+  const blobJson = JSON.stringify({ entries }).replace(/</g, "\\u003C");
+  const body = `<header><h1>glossary — ${escHtml(packLabel())}</h1><p class="sub">${existingN} in glossary.json · ${entries.length - existingN} new candidates from the script · save writes glossary.json</p></header>
+<nav><a class="c" href="/">index</a><a class="c" href="/cast">cast</a><input id="q" type="search" placeholder="Search term or Thai" autocomplete="off"><span id="count"></span><button id="savebtn" hidden>save</button><span id="status"></span>${CONTROLS_HTML}</nav>
+<main><div id="rows"></div></main>
+<script type="application/json" id="data">${blobJson}</script>`;
+  return page(`glossary — ${packLabel()}`, body, GLOSSARY_JS);
+};
+
+const CAST_JS = `
+const DATA = JSON.parse(document.getElementById("data").textContent);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const rows = document.getElementById("rows");
+const savebtn = document.getElementById("savebtn");
+const status = document.getElementById("status");
+const gsel = (g) => '<select class="gsel"><option value=""' + (g ? "" : " selected") + '>&mdash;</option><option value="m"' + (g === "m" ? " selected" : "") + '>m</option><option value="f"' + (g === "f" ? " selected" : "") + '>f</option></select>';
+const rowHtml = (s) => '<div class="trow" data-spk="' + esc(s.name) + '"' + (s.g ? ' data-g="' + s.g + '"' : "") + '>'
+  + '<span class="spk">' + esc(s.name) + (s.g === "m" || s.g === "f" ? '<b class="g g-' + s.g + '">' + s.g + '</b>' : "") + '</span>'
+  + '<span class="cbadge">' + s.count + '</span>'
+  + gsel(s.g)
+  + '</div>';
+rows.innerHTML = DATA.speakers.map(rowHtml).join("");
+let dirtyN = 0;
+let toastTimer = null;
+let saving = false;
+function updateDirtyUi() {
+  clearTimeout(toastTimer);
+  status.className = "";
+  savebtn.hidden = !dirtyN;
+  status.textContent = dirtyN ? "unsaved " + dirtyN + " change" + (dirtyN === 1 ? "" : "s") : "";
+  status.classList.toggle("unsaved", dirtyN > 0);
+}
+function toast(msg, cls) {
+  clearTimeout(toastTimer);
+  status.className = cls || "ok";
+  status.textContent = msg;
+  toastTimer = setTimeout(updateDirtyUi, 2500);
+}
+function markDirty(row) {
+  if (row.dataset.dirty) return;
+  row.dataset.dirty = "1";
+  row.classList.add("dirty");
+  dirtyN++;
+  updateDirtyUi();
+}
+function paintBadge(row) {
+  const g = row.dataset.g;
+  row.querySelector(".spk").innerHTML = esc(row.dataset.spk) + (g === "m" || g === "f" ? '<b class="g g-' + g + '">' + g + '</b>' : "");
+}
+rows.addEventListener("change", (e) => {
+  if (!e.target.classList.contains("gsel")) return;
+  const row = e.target.closest(".trow");
+  row.dataset.g = e.target.value;
+  markDirty(row);
+  paintBadge(row);
+});
+async function saveAll() {
+  if (saving || !dirtyN) return;
+  saving = true;
+  const out = {};
+  for (const row of rows.querySelectorAll(".trow")) out[row.dataset.spk] = row.querySelector(".gsel").value;
+  try {
+    const r = await fetch("/save/cast", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(out) });
+    const j = await r.json().catch(() => null);
+    if (r.ok && j && j.ok) {
+      dirtyN = 0;
+      for (const row of rows.querySelectorAll(".trow")) { delete row.dataset.dirty; row.classList.remove("dirty"); }
+      updateDirtyUi();
+      toast("saved cast: " + Object.keys(j.cast).length + " speaker" + (Object.keys(j.cast).length === 1 ? "" : "s"));
+    } else toast("save failed: " + (j && j.error ? j.error : "HTTP " + r.status), "err");
+  } catch (e) {
+    toast("save failed: " + e.message, "err");
+  }
+  saving = false;
+}
+savebtn.addEventListener("click", saveAll);
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveAll(); }
+});
+window.addEventListener("beforeunload", (e) => {
+  if (dirtyN) { e.preventDefault(); e.returnValue = ""; }
+});
+`;
+
+const castPage = (speakers) => {
+  const cast = readManifest().cast || {};
+  const rows = speakers.map((s) => ({ name: s.name, count: s.count, g: cast[s.name] || "" }));
+  const blobJson = JSON.stringify({ speakers: rows }).replace(/</g, "\\u003C");
+  const body = `<header><h1>cast — ${escHtml(packLabel())}</h1><p class="sub">${speakers.length} speaker${speakers.length === 1 ? "" : "s"} · ${Object.keys(cast).length} in pack.json cast · genders save into pack.json</p></header>
+<nav><a class="c" href="/">index</a><a class="c" href="/glossary">glossary</a><button id="savebtn" hidden>save</button><span id="status"></span>${CONTROLS_HTML}</nav>
+<main class="cast"><div id="rows"></div></main>
+<script type="application/json" id="data">${blobJson}</script>`;
+  return page(`cast — ${packLabel()}`, body, CAST_JS);
 };
 
 // ---- save endpoint ----
@@ -547,6 +815,87 @@ const saveChapter = (stem, raw) => {
     return { code: 500, obj: { ok: false, error: `writing ${stem}.jsonl failed: ${e.message}` } };
   }
   return { code: 200, obj: { ok: true, lines: lines.length, bytes: Buffer.byteLength(data, "utf8") } };
+};
+const readBody = (req) => new Promise((resolve, reject) => {
+  const chunks = [];
+  let size = 0;
+  req.on("data", (c) => {
+    size += c.length;
+    if (size > MAX_BODY) {
+      chunks.length = 0;
+      reject(new Error("too-big"));
+      req.resume();
+      return;
+    }
+    chunks.push(c);
+  });
+  req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+  req.on("error", () => reject(new Error("request aborted")));
+});
+const withBody = async (req, res, fn) => {
+  let raw;
+  try {
+    raw = await readBody(req);
+  } catch {
+    return json(res, 413, { ok: false, error: "request body is over 20 MB" });
+  }
+  const result = fn(raw);
+  json(res, result.code, result.obj);
+};
+const tryParse = (raw) => {
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    return null;
+  }
+};
+const atomicWrite = (name, data) => {
+  const tmp = path.join(dirAbs, `.${name}.tmp`);
+  try {
+    fs.writeFileSync(tmp, data, "utf8");
+    fs.renameSync(tmp, path.join(dirAbs, name));
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    throw e;
+  }
+};
+const saveGlossary = (raw) => {
+  const body = tryParse(raw);
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return { code: 400, obj: { ok: false, error: "body must be a JSON object of term -> Thai" } };
+  for (const [k, v] of Object.entries(body)) {
+    if (!k.trim()) return { code: 400, obj: { ok: false, error: "glossary term is empty" } };
+    if (typeof v !== "string" || !v.trim()) return { code: 400, obj: { ok: false, error: `glossary "${k}" has no Thai` } };
+  }
+  try {
+    atomicWrite("glossary.json", JSON.stringify(body, null, 2) + "\n");
+  } catch (e) {
+    return { code: 500, obj: { ok: false, error: `writing glossary.json failed: ${e.message}` } };
+  }
+  return { code: 200, obj: { ok: true, terms: Object.keys(body).length } };
+};
+const saveCast = (raw) => {
+  const body = tryParse(raw);
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return { code: 400, obj: { ok: false, error: "body must be a JSON object of speaker -> m/f" } };
+  for (const [k, v] of Object.entries(body)) {
+    if (!k.trim()) return { code: 400, obj: { ok: false, error: "cast speaker name is empty" } };
+    if (v !== "" && v !== "m" && v !== "f") return { code: 400, obj: { ok: false, error: `cast "${k}" must be "m", "f" or ""` } };
+  }
+  let manifest;
+  try {
+    manifest = readManifest();
+  } catch (e) {
+    return { code: 500, obj: { ok: false, error: e.message } };
+  }
+  const cast = manifest.cast || (manifest.cast = {});
+  for (const [k, v] of Object.entries(body)) {
+    if (v === "") delete cast[k]; else cast[k] = v;
+  }
+  try {
+    atomicWrite("pack.json", JSON.stringify(manifest, null, 2) + "\n");
+  } catch (e) {
+    return { code: 500, obj: { ok: false, error: `writing pack.json failed: ${e.message}` } };
+  }
+  return { code: 200, obj: { ok: true, cast } };
 };
 const json = (res, code, obj, extra) => {
   res.writeHead(code, Object.assign({ "Content-Type": "application/json; charset=utf-8" }, extra || {}));
@@ -592,6 +941,38 @@ const server = http.createServer((req, res) => {
     sendPage(res, pageHtml);
     return;
   }
+  if (pathname === "/glossary") {
+    if (req.method !== "GET") return json(res, 405, { ok: false, error: "method not allowed, use GET" }, { Allow: "GET" });
+    let pageHtml;
+    try {
+      pageHtml = glossaryPage(glossaryEntries());
+    } catch (e) {
+      return json(res, 500, { ok: false, error: e.message });
+    }
+    sendPage(res, pageHtml);
+    return;
+  }
+  if (pathname === "/cast") {
+    if (req.method !== "GET") return json(res, 405, { ok: false, error: "method not allowed, use GET" }, { Allow: "GET" });
+    let pageHtml;
+    try {
+      pageHtml = castPage(speakerRows());
+    } catch (e) {
+      return json(res, 500, { ok: false, error: e.message });
+    }
+    sendPage(res, pageHtml);
+    return;
+  }
+  if (pathname === "/save/glossary") {
+    if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed, use POST" }, { Allow: "POST" });
+    withBody(req, res, saveGlossary);
+    return;
+  }
+  if (pathname === "/save/cast") {
+    if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed, use POST" }, { Allow: "POST" });
+    withBody(req, res, saveCast);
+    return;
+  }
   if (pathname.startsWith("/save/")) {
     if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed, use POST" }, { Allow: "POST" });
     let stem = null;
@@ -601,28 +982,7 @@ const server = http.createServer((req, res) => {
     if (!stem || stem.includes("/") || stem.includes("\\") || !stems.has(stem)) {
       return json(res, 404, { ok: false, error: "unknown chapter stem" });
     }
-    const chunks = [];
-    let size = 0;
-    let done = false;
-    req.on("data", (c) => {
-      if (done) return;
-      size += c.length;
-      if (size > MAX_BODY) {
-        done = true;
-        chunks.length = 0;
-        json(res, 413, { ok: false, error: "request body is over 20 MB" });
-        req.resume();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on("end", () => {
-      if (done) return;
-      done = true;
-      const result = saveChapter(stem, Buffer.concat(chunks).toString("utf8"));
-      json(res, result.code, result.obj);
-    });
-    req.on("error", () => {});
+    withBody(req, res, (raw) => saveChapter(stem, raw));
     return;
   }
   json(res, 404, { ok: false, error: "not found" });
