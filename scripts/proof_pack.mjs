@@ -1092,7 +1092,6 @@ const glossaryPage = (entries) => {
 const CAST_JS = `
 const DATA = JSON.parse(document.getElementById("data").textContent);
 const rows = document.getElementById("rows");
-const savebtn = document.getElementById("savebtn");
 const status = document.getElementById("status");
 const gsel = (g) => '<select class="gsel"><option value=""' + (g ? "" : " selected") + '>&mdash;</option><option value="m"' + (g === "m" ? " selected" : "") + '>m</option><option value="f"' + (g === "f" ? " selected" : "") + '>f</option></select>';
 const suggHtml = (s) => (s.sg === "m" || s.sg === "f") && s.sg !== s.g
@@ -1164,28 +1163,23 @@ async function summarizeAll() {
 }
 aibatch.addEventListener("click", summarizeAll);
 paintBatch();
-let dirtyN = 0;
 let toastTimer = null;
-let saving = false;
-function updateDirtyUi() {
-  clearTimeout(toastTimer);
-  status.className = "";
-  savebtn.hidden = !dirtyN;
-  status.textContent = dirtyN ? "unsaved " + dirtyN + " change" + (dirtyN === 1 ? "" : "s") : "";
-  status.classList.toggle("unsaved", dirtyN > 0);
-}
 function toast(msg, cls) {
   clearTimeout(toastTimer);
   status.className = cls || "ok";
   status.textContent = msg;
-  toastTimer = setTimeout(updateDirtyUi, 2500);
+  toastTimer = setTimeout(function() { status.textContent = ""; status.className = ""; }, 2500);
 }
-function markDirty(row) {
-  if (row.dataset.dirty) return;
-  row.dataset.dirty = "1";
-  row.classList.add("dirty");
-  dirtyN++;
-  updateDirtyUi();
+async function saveCast() {
+  const out = {};
+  for (const r of rows.querySelectorAll(".trow")) out[r.dataset.spk] = r.querySelector(".gsel").value;
+  try {
+    const j = await aiPost("/save/cast", out);
+    for (const r of rows.querySelectorAll(".trow")) { r.dataset.g = r.querySelector(".gsel").value; paintBadge(r); }
+    aiNote("saved cast: " + Object.keys(j.cast).length + " speaker" + (Object.keys(j.cast).length === 1 ? "" : "s"));
+  } catch (err) {
+    aiErr("cast: " + err.message);
+  }
 }
 function paintBadge(row) {
   const g = row.dataset.g;
@@ -1195,12 +1189,9 @@ rows.addEventListener("click", async (e) => {
   const apply = e.target.closest(".b-apply");
   if (apply) {
     const row = apply.closest(".trow");
-    const sel = row.querySelector(".gsel");
-    sel.value = row.dataset.sg;
-    row.dataset.g = sel.value;
-    markDirty(row);
-    paintBadge(row);
+    row.querySelector(".gsel").value = row.dataset.sg;
     row.querySelector(".sugg").hidden = true;
+    saveCast();
     return;
   }
   const ai = e.target.closest(".b-ai");
@@ -1219,13 +1210,7 @@ rows.addEventListener("click", async (e) => {
   ai.textContent = "AI";
 });
 rows.addEventListener("change", async (e) => {
-  if (e.target.classList.contains("gsel")) {
-    const row = e.target.closest(".trow");
-    row.dataset.g = e.target.value;
-    markDirty(row);
-    paintBadge(row);
-    return;
-  }
+  if (e.target.classList.contains("gsel")) { saveCast(); return; }
   if (e.target.classList.contains("sumedit")) {
     const s = DATA.speakers.find((x) => x.name === e.target.closest(".trow").dataset.spk);
     try {
@@ -1234,32 +1219,6 @@ rows.addEventListener("change", async (e) => {
       aiErr(err.message);
     }
   }
-});
-async function saveAll() {
-  if (saving || !dirtyN) return;
-  saving = true;
-  const out = {};
-  for (const row of rows.querySelectorAll(".trow")) out[row.dataset.spk] = row.querySelector(".gsel").value;
-  try {
-    const r = await fetch("/save/cast", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(out) });
-    const j = await r.json().catch(() => null);
-    if (r.ok && j && j.ok) {
-      dirtyN = 0;
-      for (const row of rows.querySelectorAll(".trow")) { delete row.dataset.dirty; row.classList.remove("dirty"); }
-      updateDirtyUi();
-      toast("saved cast: " + Object.keys(j.cast).length + " speaker" + (Object.keys(j.cast).length === 1 ? "" : "s"));
-    } else toast("save failed: " + (j && j.error ? j.error : "HTTP " + r.status), "err");
-  } catch (e) {
-    toast("save failed: " + e.message, "err");
-  }
-  saving = false;
-}
-savebtn.addEventListener("click", saveAll);
-document.addEventListener("keydown", (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveAll(); }
-});
-window.addEventListener("beforeunload", (e) => {
-  if (dirtyN) { e.preventDefault(); e.returnValue = ""; }
 });
 `;
 
@@ -1271,7 +1230,7 @@ const castPage = (speakers) => {
   });
   const blobJson = JSON.stringify({ speakers: rows }).replace(/</g, "\\u003C");
   const body = `<header><h1>cast — ${escHtml(packLabel())}</h1><p class="sub">${speakers.length} speaker${speakers.length === 1 ? "" : "s"} · ${Object.keys(cast).length} in pack.json cast · genders save into pack.json</p></header>
-<nav><a class="c" href="/">index</a><a class="c" href="/glossary">glossary</a>${LM_HTML}<button class="tab" id="aibatch" hidden>summarize all</button><button id="savebtn" hidden>save</button><span id="status"></span><span id="aistatus"></span>${CONTROLS_HTML}</nav>
+<nav><a class="c" href="/">index</a><a class="c" href="/glossary">glossary</a>${LM_HTML}<button class="tab" id="aibatch" hidden>summarize all</button><span id="status"></span><span id="aistatus"></span>${CONTROLS_HTML}</nav>
 <main class="cast"><div id="rows"></div></main>
 <script type="application/json" id="data">${blobJson}</script>`;
   return page(`cast — ${packLabel()}`, body, CAST_JS + LM_JS);
