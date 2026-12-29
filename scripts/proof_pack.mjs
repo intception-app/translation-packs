@@ -232,6 +232,56 @@ const lmConfig = (raw) => {
   return { code: 200, obj: { ok: true, lm: { url: lmUrl(), model: sidecar.lm.model || null } } };
 };
 console.log(`lm: ${lmUrl()}${sidecar.lm.model ? ` model ${sidecar.lm.model}` : " (model unset, sidecar " + SIDECAR + ")"}`);
+// translation rules are the build skill's "4. Translate" rules, for target_lang th
+const TRANSLATE_SYSTEM = [
+  "You translate one line of a game script from English into Thai (target_lang th).",
+  "The speaker's gender decides the wording: a male speaker uses ผม/ครับ, a female speaker uses ฉัน/ค่ะ, and a speaker with no known gender (including ???) stays neutral: ฉัน, never ครับ ค่ะ คะ.",
+  "Glossary terms use their exact Thai spelling, given in the prompt.",
+  'Keep "?", "…", "—" and quotation marks from the source. Drop the statement full stop and the exclamation mark; the output never ends with "." or "!".',
+  "Numerals stay Arabic digits. Acronyms and codes (SPDM, Su-02Be) stay Latin.",
+  "Translate what the line does in its scene, not word by word.",
+  "Output ONLY the Thai translation of the last line of the user message, on a single line. No quotes, no speaker name, no brackets, no labels, no explanation.",
+].join("\n");
+const translatePrompt = (manifest, lines, li) => {
+  const l = lines[li];
+  const cast = manifest.cast || {};
+  const winEn = lines.slice(Math.max(0, li - 3), li + 4).map((x) => x.en || "").join("\n");
+  const terms = Object.entries(readGlossary()).filter(([k]) => k && winEn.toLowerCase().includes(k.toLowerCase())).map(([k, v]) => `${k}=${v}`);
+  const g = cast[l.speaker];
+  const parts = [`Game: ${manifest.name || manifest.id || "?"}`, `Speaker: ${l.speaker || "???"} (gender: ${g === "m" ? "male, uses ผม/ครับ" : g === "f" ? "female, uses ฉัน/ค่ะ" : "unknown, neutral — never ครับ/ค่ะ/คะ"})`];
+  if (terms.length) parts.push(`Glossary: ${terms.join("; ")}`);
+  const before = lines.slice(Math.max(0, li - 3), li);
+  if (before.length) {
+    parts.push("", "Context (before):");
+    before.forEach((x, i) => {
+      parts.push(`${i + 1}. ${x.speaker || "???"}: ${x.en}`);
+      if (x.th) parts.push(`   th: ${x.th}`);
+    });
+  }
+  parts.push("", "Translate the LAST line of this message into Thai. Output only the Thai:", l.en);
+  const after = lines.slice(li + 1, li + 4);
+  if (after.length) {
+    parts.push("", "Context (after):");
+    after.forEach((x, i) => parts.push(`${i + 1}. ${x.speaker || "???"}: ${x.en}`));
+  }
+  return [
+    { role: "system", content: TRANSLATE_SYSTEM },
+    { role: "user", content: parts.join("\n") },
+  ];
+};
+const cleanThai = (s) => {
+  let t = s.trim();
+  const pairs = { '"': '"', "“": "”", "‘": "’", "'": "'" };
+  for (const [a, b] of Object.entries(pairs)) {
+    if (t.length >= 2 && t.startsWith(a) && t.endsWith(b)) {
+      t = t.slice(1, -1).trim();
+      break;
+    }
+  }
+  t = t.replace(/^(?:text|th|thai|translation|output)\s*[:：]\s*/i, "");
+  t = t.replace(/[.!]+$/, "");
+  return t.replace(/\s*\r?\n\s*/g, " ").replace(/ {2,}/g, " ").trim();
+};
 
 // ---- glossary and cast (read fresh on every page GET) ----
 const readGlossary = () => {
@@ -546,6 +596,7 @@ const metaHtml = (l) => {
     meta += '<span class="spk">' + esc(l.speaker) + (g === "m" || g === "f" ? '<b class="g g-' + g + '">' + g + '</b>' : "") + '</span>';
   }
   if (l.type && l.type !== "dialog") meta += '<span class="ty">' + esc(l.type) + '</span>';
+  meta += '<span class="rowbtns"><button class="b-ai" title="translate this line with the local model">AI</button></span>';
   return meta;
 };
 const rowHtml = (li, l) => '<div class="row" data-ch="0" data-li="' + li + '" data-s="' + esc(haystack(l)) + '"><span class="idx">' + (li + 1) + '</span><span class="meta">' + metaHtml(l) + '</span><p class="en" title="click to edit">' + esc(l.en) + '</p><p class="th" title="click to edit">' + esc(l.th) + '</p></div>';
@@ -556,6 +607,8 @@ const status = document.getElementById("status");
 const tabs = document.getElementById("tabs");
 const rows = document.getElementById("rows");
 let activeKey = null;
+let aiRunning = false;
+let aiStop = false;
 function groups() {
   const g = new Map();
   for (let i = 0; i < CH.lines.length; i++) {
@@ -569,11 +622,12 @@ function groups() {
 function renderTabs() {
   const gs = groups();
   if (activeKey === null || !gs.some((x) => x.key === activeKey)) activeKey = gs.length ? gs[0].key : null;
-  tabs.innerHTML = gs.map((g) => '<button class="tab' + (g.key === activeKey ? " on" : "") + '" data-k="' + esc(g.key) + '">' + (g.key === "" ? "Opening" : "Part " + esc(g.key)) + " <i>" + g.idxs.length + "</i></button>").join("");
+  tabs.innerHTML = gs.map((g) => '<button class="tab' + (g.key === activeKey ? " on" : "") + '" data-k="' + esc(g.key) + '">' + (g.key === "" ? "Opening" : "Part " + esc(g.key)) + " <i>" + g.idxs.length + "</i></button>").join("") + '<button class="tab" id="aibatch" hidden></button>';
 }
 function renderRows() {
   const g = groups().find((x) => x.key === activeKey);
   rows.innerHTML = g ? g.idxs.map((li) => rowHtml(li, CH.lines[li])).join("") : "";
+  paintBatch();
 }
 function runSearch() {
   const s = q.value.trim().toLowerCase();
@@ -588,7 +642,9 @@ function runSearch() {
 }
 tabs.addEventListener("click", (e) => {
   const b = e.target.closest(".tab");
-  if (!b || b.dataset.k === activeKey) return;
+  if (!b) return;
+  if (b.id === "aibatch") { runBatch(); return; }
+  if (b.dataset.k === activeKey) return;
   activeKey = b.dataset.k;
   renderTabs();
   renderRows();
@@ -693,6 +749,7 @@ document.addEventListener("click", (e) => {
     else if (e.target.closest(".b-cancel")) cancelEdit(row);
     return;
   }
+  if (e.target.closest(".b-ai")) { aiTranslate(row); return; }
   if (e.target.closest(".en") || e.target.closest(".th")) enterEdit(row);
 });
 document.addEventListener("keydown", (e) => {
@@ -725,6 +782,65 @@ async function saveAll() {
   saving = false;
   if (lastErr) toast("save failed: " + lastErr, "err");
   else toast("saved " + okN + " chapter" + (okN === 1 ? "" : "s"));
+}
+// ---- AI translate ----
+async function aiTranslateInner(li, row) {
+  const j = await aiPost("/lm/translate", { stem: CH.stem, li: li });
+  CH.lines[li].th = j.th;
+  markDirty(CH.stem);
+  const cur = rows.querySelector('.row[data-li="' + li + '"]');
+  if (cur && !cur.classList.contains("editing")) renderRow(cur);
+}
+async function aiTranslate(row) {
+  const li = +row.dataset.li;
+  const btn = row.querySelector(".b-ai");
+  if (!btn || btn.dataset.busy) return;
+  btn.dataset.busy = "1";
+  btn.textContent = "…";
+  try {
+    await aiTranslateInner(li, row);
+  } catch (e) {
+    aiErr(e.message);
+  }
+  const cur = rows.querySelector('.row[data-li="' + li + '"] .b-ai');
+  if (cur) { delete cur.dataset.busy; cur.textContent = "AI"; }
+}
+function paintBatch() {
+  const btn = document.getElementById("aibatch");
+  if (!btn) return;
+  if (aiRunning) { btn.hidden = false; btn.textContent = "stop AI"; return; }
+  const g = groups().find((x) => x.key === activeKey);
+  const n = g ? g.idxs.filter((li) => !(CH.lines[li].th || "").trim()).length : 0;
+  btn.hidden = !n;
+  btn.textContent = "translate empty TH (" + n + ")";
+}
+async function runBatch() {
+  if (aiRunning) { aiStop = true; return; }
+  const g = groups().find((x) => x.key === activeKey);
+  const targets = g ? g.idxs.filter((li) => !(CH.lines[li].th || "").trim()) : [];
+  if (!targets.length) return;
+  aiRunning = true;
+  aiStop = false;
+  paintBatch();
+  let done = 0, failed = 0;
+  for (const li of targets) {
+    if (aiStop) break;
+    status.className = "";
+    status.textContent = "AI " + done + "/" + targets.length + "…";
+    const row = rows.querySelector('.row[data-li="' + li + '"]');
+    try {
+      if (row && row.classList.contains("editing")) throw new Error("row is being edited");
+      await aiTranslateInner(li, row);
+      done++;
+    } catch (e) {
+      failed++;
+    }
+    paintBatch();
+  }
+  aiRunning = false;
+  aiStop = false;
+  paintBatch();
+  toast("AI done " + done + (failed ? ", failed " + failed : ""), failed && !done ? "err" : "ok");
 }
 savebtn.addEventListener("click", saveAll);
 window.addEventListener("beforeunload", (e) => {
@@ -762,10 +878,10 @@ const chapterPage = ({ manifest, chapter }) => {
   if (blob.next) navLinks.push(`<a class="c" href="/ch/${encodeURIComponent(blob.next.stem)}" title="${escHtml(blob.next.title)}">${escHtml(blob.next.stem)} &rarr;</a>`);
   navLinks.push('<a class="c" href="/glossary">glossary</a><a class="c" href="/cast">cast</a>');
   const body = `<header><h1><span class="stem">${escHtml(chapter.stem)}</span>${escHtml(chapter.title_en || chapter.stem)}</h1>${chapter.title_th ? `<p class="ct">${escHtml(chapter.title_th)}</p>` : ""}<p class="cv">${cv.join(" · ")}</p></header>
-<nav>${navLinks.join("")}<input id="q" type="search" placeholder="Search EN / TH / speaker" autocomplete="off"><span id="count"></span><button id="savebtn" hidden>save</button><span id="status"></span>${CONTROLS_HTML}</nav>
+<nav>${navLinks.join("")}${LM_HTML}<input id="q" type="search" placeholder="Search EN / TH / speaker" autocomplete="off"><span id="count"></span><button id="savebtn" hidden>save</button><span id="status"></span><span id="aistatus"></span>${CONTROLS_HTML}</nav>
 <main><div id="tabs"></div><div id="rows"></div></main>
 <script type="application/json" id="data">${blobJson}</script>`;
-  return page(`${chapter.stem} — ${manifest.name || manifest.id || "pack"}`, body, CHAPTER_JS);
+  return page(`${chapter.stem} — ${manifest.name || manifest.id || "pack"}`, body, CHAPTER_JS + LM_JS);
 };
 
 const packLabel = () => {
@@ -1288,6 +1404,25 @@ const server = http.createServer(async (req, res) => {
     withBody(req, res, async (raw) => {
       try {
         return await lmSpeaker(tryParse(raw));
+      } catch (e) {
+        return { code: 502, obj: { ok: false, error: e.message } };
+      }
+    });
+    return;
+  }
+  if (pathname === "/lm/translate") {
+    if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed, use POST" }, { Allow: "POST" });
+    withBody(req, res, async (raw) => {
+      try {
+        const body = tryParse(raw);
+        const stem = body && body.stem;
+        if (!stem || stem.includes("/") || stem.includes("\\") || !stems.has(stem)) return { code: 404, obj: { ok: false, error: "unknown chapter stem" } };
+        const li = body ? body.li : undefined;
+        const lines = chapterLines(stem);
+        if (!Number.isInteger(li) || li < 0 || li >= lines.length) return { code: 400, obj: { ok: false, error: `li out of range, the chapter has ${lines.length} lines` } };
+        const th = cleanThai(await lmChat(translatePrompt(readManifest(), lines, li)));
+        if (!th) return { code: 502, obj: { ok: false, error: "LM Studio returned an empty translation" } };
+        return { code: 200, obj: { ok: true, th } };
       } catch (e) {
         return { code: 502, obj: { ok: false, error: e.message } };
       }

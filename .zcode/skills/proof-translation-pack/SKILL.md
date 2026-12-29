@@ -19,10 +19,20 @@ The server binds 127.0.0.1:8123 (`--port` to change) and prints the URL. Open it
 2. Edit the wrong rows. `th` fixes, speaker or type corrections, part moves. Changing `en` shows a warning, because `en` is the lookup key the app matches captured screen text against.
 3. Press Ctrl+S. Every dirty chapter is saved: the page sends the chapter's full line array, the server validates it, and the chapter JSONL is replaced atomically. No autosave. Unsaved edits are lost on close or on navigating to another chapter; the page warns.
 
+## AI assist (LM Studio)
+
+With LM Studio running locally (OpenAI-compatible server, default `http://127.0.0.1:1234/v1`), the proof pages assist the loop:
+
+- The chapter, glossary and cast pages show an LM Studio pill (green when the server answers) and a model dropdown fed by `/models` with embedding models filtered out. Picking a model sends it to the server; `--lm <base-url>` overrides the URL for one run.
+- The glossary page lists the existing `glossary.json` keys plus candidate terms harvested from the script (always-capitalized tokens and repeated capitalized bigrams), with line counts. Each term row has an AI button asking the model for a 1–2 sentence Thai summary; "summarize all" walks the missing ones sequentially.
+- The cast page lists every speaker with a line count, a gender select bound to `pack.json`'s `cast`, and an AI button that summarizes the speaker and suggests a gender to apply.
+- A chapter row's AI button translates that line; "translate empty TH" batch-fills the active tab's untranslated rows one by one and can be stopped between lines. All fills land as ordinary dirty rows — nothing is written until Ctrl+S.
+- Term and speaker summaries are kept in the sidecar `<pack-folder>.proof.json` beside the pack folder, never inside it, so they survive reloads and never enter the pack folder or a publish zip. Saving the glossary page writes `glossary.json`; saving the cast page writes `cast` in `pack.json`.
+
 ## Rules
 
 - While a proof session is open, the server is the only writer for that pack folder. Never hand-edit a chapter JSONL in parallel. Last save wins.
-- The only file the server leaves in the pack folder is the transient `.<stem>.jsonl.tmp` during an atomic save. Anything else appearing there is a bug.
+- The only files the server leaves in the pack folder are the transient `.<stem>.jsonl.tmp`, `.glossary.json.tmp` and `.pack.json.tmp` during an atomic save. Anything else appearing there is a bug. The LM sidecar `<pack-folder>.proof.json` and its tmp live beside the pack folder, never inside it.
 - Saved changes are ordinary tracked changes. Commit them, and raise `version` in `pack.json` before publishing (README, "Publishing a pack"; the build contract is the sibling `build-translation-pack` skill in this repository).
 - The page re-reads the pack from disk on every reload, so `pack.json` edits (cast, titles) show after a browser reload. Adding or removing a chapter file needs a server restart, because the chapter list is fixed at startup.
-- Gender wording problems may need a `cast` entry in `pack.json`. The proof page cannot edit cast yet, so add it by hand, reload the page, and re-check the affected speaker's lines with a speaker search.
+- Gender wording problems may need a `cast` entry in `pack.json`. Set it on the cast page (or by hand in `pack.json`), reload the page, and re-check the affected speaker's lines with a speaker search.
