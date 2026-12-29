@@ -264,8 +264,25 @@ const translateSystem = (genderless) => [
   "Translate what the line does in its scene, not word by word.",
   "Output ONLY the Thai translation of the last line of the user message, on a single line. No quotes, no speaker name, no brackets, no labels, no explanation.",
 ].join("\n");
-const translatePrompt = (manifest, lines, li, en) => {
+const translateTitleSystem = [
+  "You translate one title card of a game script from English into Thai.",
+  "Translate the title as a title: concise, a single line, no politeness particles (ครับ ค่ะ คะ จ้า จ้ะ), no quotation marks.",
+  "Glossary terms use their exact Thai spelling, given in the prompt.",
+  "Numerals stay Arabic digits. Keep \"·\" separators.",
+  "Output ONLY the Thai translation of the title, on a single line. No quotes, no brackets, no labels, no explanation.",
+].join("\n");
+const translatePrompt = (manifest, meta, lines, li, en) => {
   const l = lines[li];
+  if (l.type === "title") {
+    const titleEn = en || l.en;
+    const terms = Object.entries(readGlossary()).filter(([k]) => k && titleEn.toLowerCase().includes(k.toLowerCase())).map(([k, v]) => `${k}=${v}`);
+    const parts = [`Game: ${manifest.name || manifest.id || "?"}`, `Kind: ${l.part ? "part" : "chapter"} title card`];
+    if (terms.length) parts.push(`Glossary: ${terms.join("; ")}`);
+    const known = [meta.title_th, meta.subtitle_th].filter((t) => typeof t === "string" && t.trim());
+    if (known.length) parts.push(`Existing titles for this chapter, match their style: ${known.join("; ")}`);
+    parts.push("", "Translate this title into Thai. Output only the Thai:", titleEn);
+    return [{ role: "system", content: translateTitleSystem }, { role: "user", content: parts.join("\n") }];
+  }
   const cast = manifest.cast || {};
   const genderless = !!(manifest.style && manifest.style.genderless);
   const winEn = lines.slice(Math.max(0, li - 3), li + 4).map((x) => x.en || "").join("\n");
@@ -1497,7 +1514,14 @@ const server = http.createServer(async (req, res) => {
         if (li >= lines.length) return { code: 400, obj: { ok: false, error: `li out of range, the chapter has ${lines.length} lines` } };
         const en = body.en;
         if (en !== undefined && (typeof en !== "string" || !en.trim())) return { code: 400, obj: { ok: false, error: "en must be a non-empty string" } };
-        const th = cleanThai(await lmChat(translatePrompt(readManifest(), lines, li, en)));
+        const manifest = readManifest();
+        const meta = chapterMeta(manifest, stem);
+        if (lines[li].type === "title") {
+          const eff = (en || lines[li].en || "").trim();
+          const hit = [[meta.title_en, meta.title_th], [meta.subtitle_en, meta.subtitle_th]].find(([e, t]) => typeof e === "string" && e.trim() === eff && typeof t === "string" && t.trim());
+          if (hit) return { code: 200, obj: { ok: true, th: hit[1].trim() } };
+        }
+        const th = cleanThai(await lmChat(translatePrompt(manifest, meta, lines, li, en)));
         if (!th) return { code: 502, obj: { ok: false, error: "LM Studio returned an empty translation" } };
         return { code: 200, obj: { ok: true, th } };
       } catch (e) {
