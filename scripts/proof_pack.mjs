@@ -321,10 +321,11 @@ const TOKEN = /(?:[A-Z][A-Za-z0-9]*(?:[-'’][A-Za-z0-9]+)*)/g;
 const LOWER_TOKEN = /(?:[a-z][A-Za-z0-9]*(?:[-'’][A-Za-z0-9]+)*)/g;
 const glossaryEntries = () => {
   const glossary = readGlossary();
+  const chapters = loadPack().chapters;
   const counts = new Map();
   const lowers = new Map();
   const bigrams = new Map();
-  for (const c of loadPack().chapters) {
+  for (const c of chapters) {
     for (const l of c.lines) {
       const en = l.en || "";
       if (!en) continue;
@@ -345,7 +346,12 @@ const glossaryEntries = () => {
     if (n < 2 || bg.split(" ").some(stopped)) continue;
     cand.set(bg, n);
   }
-  const entries = Object.entries(glossary).map(([term, th]) => ({ term, th, count: cand.get(term) || 0, ex: true, sum: (sidecar.terms[term] || {}).summary || "" }));
+  const entries = Object.entries(glossary).map(([term, th]) => {
+    const re = new RegExp("\\b" + term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "g");
+    let count = 0;
+    for (const c of chapters) for (const l of c.lines) if (l.en) count += [...l.en.matchAll(re)].length;
+    return { term, th, count, ex: true, sum: (sidecar.terms[term] || {}).summary || "" };
+  });
   const seen = new Set(Object.keys(glossary));
   const rest = [...cand].filter(([t]) => !seen.has(t) && !stopped(t) && !lowers.has(t.toLowerCase())).sort((a, b) => b[1] - a[1] || collator.compare(a[0], b[0]));
   for (const [term, count] of rest) entries.push({ term, th: "", count, ex: false, sum: sidecar.terms[term] ? sidecar.terms[term].summary || "" : "" });
