@@ -7,14 +7,16 @@
 //   node proof_pack.mjs <pack-folder> [--port N] [--lm http://127.0.0.1:1234/v1]
 // GETs never write. A save touches only <stem>.jsonl, glossary.json or
 // pack.json inside the pack folder, each replaced atomically via its own
-// .<name>.tmp for a few milliseconds. The LM sidecar <pack-folder>.proof.json
+// .<name>.tmp for a few milliseconds. A chapter save tolerates lines whose
+// th is empty or missing (a mid-fill chapter saves); the build validator
+// still refuses them at publish. The LM sidecar <pack-folder>.proof.json
 // and its tmp live BESIDE the pack folder, never inside it.
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
 const usage = () => {
-  console.error("usage: node proof_pack.mjs <pack-folder> [--port N]");
+  console.error("usage: node proof_pack.mjs <pack-folder> [--port N] [--lm http://127.0.0.1:1234/v1]");
   process.exit(2);
 };
 
@@ -599,7 +601,7 @@ const metaHtml = (l) => {
   meta += '<span class="rowbtns"><button class="b-ai" title="translate this line with the local model">AI</button></span>';
   return meta;
 };
-const rowHtml = (li, l) => '<div class="row" data-ch="0" data-li="' + li + '" data-s="' + esc(haystack(l)) + '"><span class="idx">' + (li + 1) + '</span><span class="meta">' + metaHtml(l) + '</span><p class="en" title="click to edit">' + esc(l.en) + '</p><p class="th" title="click to edit">' + esc(l.th) + '</p></div>';
+const rowHtml = (li, l) => '<div class="row" data-ch="0" data-li="' + li + '" data-s="' + esc(haystack(l)) + '"><span class="idx">' + (li + 1) + '</span><span class="meta">' + metaHtml(l) + '</span><p class="en" title="click to edit">' + esc(l.en) + '</p><p class="th" title="click to edit">' + esc(l.th || "") + '</p></div>';
 const q = document.getElementById("q");
 const count = document.getElementById("count");
 const savebtn = document.getElementById("savebtn");
@@ -717,7 +719,6 @@ function saveEdit(row) {
   let bad = null;
   let part;
   if (!enV.trim()) bad = row.querySelector(".f-en");
-  else if (!thV.trim()) bad = row.querySelector(".f-th");
   else if (pv !== "") {
     const n = Number(pv);
     if (!Number.isInteger(n) || n < 1) bad = row.querySelector(".f-part");
@@ -1191,7 +1192,8 @@ const castPage = (speakers) => {
 const MAX_BODY = 20 * 1024 * 1024;
 const lineProblem = (l, i) => {
   if (typeof l !== "object" || l === null || Array.isArray(l)) return `line ${i} is not an object`;
-  for (const k of ["en", "th"]) if (typeof l[k] !== "string" || !l[k].trim()) return `line ${i}: "${k}" must be a non-empty string`;
+  if (typeof l.en !== "string" || !l.en.trim()) return `line ${i}: "en" must be a non-empty string`;
+  if (l.th !== undefined && typeof l.th !== "string") return `line ${i}: "th" must be a string if present`;
   for (const k of ["speaker", "type"]) if (l[k] !== undefined && (typeof l[k] !== "string" || !l[k].trim())) return `line ${i}: "${k}" must be a non-empty string`;
   if (l.part !== undefined && (!Number.isInteger(l.part) || l.part < 1)) return `line ${i}: "part" must be a positive integer`;
   return null;
