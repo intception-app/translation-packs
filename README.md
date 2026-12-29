@@ -7,12 +7,22 @@ The catalog and the versioned pack archives that [Langception](https://github.co
 - `translation-pack-releases/catalog.json` — the catalog. One entry per published pack: id, name, version, the zip's URL, the zip's size, and a pin (name, SHA-256, size) for every file in the zip.
 - `translation-pack-releases/<id>-<version>.zip` — one archive per published version. A publish keeps the newest zip and the one before it, so an app that read the catalog a few minutes ago still finds its zip. The raw CDN caches a file for about five minutes.
 
-## Publishing a pack
+## Proofing a pack
 
-A pack is built in the Langception repository with the `build-translation-pack` skill (`.agents/skills/build-translation-pack/`). To publish a finished pack, put the pack folder inside a clone of this repository and run Langception's publish script with that folder as its argument:
+Proof or fix a pack's translations in place:
 
 ```
-node <path-to-langception>/.agents/skills/build-translation-pack/scripts/publish_pack.mjs <pack-folder>
+node scripts/proof_pack.mjs <pack-folder>
+```
+
+The command starts a local server on 127.0.0.1:8123 (`--port` to change) and prints the URL. The page shows every line as side-by-side EN | TH with the speaker and cast gender badge, grouped game → chapter → part, searchable. Edit a row, press Ctrl+S, and the changed chapters are written back to their JSONL files. A save replaces the whole chapter file, and the server is the only writer. The edited files are ordinary tracked changes: commit them, and raise the pack's `version` if you publish them.
+
+## Publishing a pack
+
+A pack is built with the `build-translation-pack` skill in this repository (`.zcode/skills/build-translation-pack/`). To publish a finished pack, put the pack folder inside a clone of this repository and run the publish script from the clone's root with the folder as its argument:
+
+```
+node .zcode/skills/build-translation-pack/scripts/publish_pack.mjs <pack-folder>
 git add translation-pack-releases
 git commit -m "translation-pack-releases: <id> <version>"
 git push
