@@ -226,17 +226,20 @@ const lmSpeaker = async (body) => {
 const lmConfig = (raw) => {
   const body = tryParse(raw);
   if (body === null || typeof body !== "object" || Array.isArray(body)) return { code: 400, obj: { ok: false, error: "body must be a JSON object" } };
+  let changed = false;
   if (body.url !== undefined) {
     let u;
     try { u = new URL(body.url); } catch {}
     if (!u || (u.protocol !== "http:" && u.protocol !== "https:")) return { code: 400, obj: { ok: false, error: "url must be an http(s) URL" } };
     sidecar.lm.url = body.url;
+    changed = true;
   }
   if (body.model !== undefined) {
     if (typeof body.model !== "string" || !body.model.trim()) return { code: 400, obj: { ok: false, error: "model must be a non-empty string" } };
     sidecar.lm.model = body.model;
+    changed = true;
   }
-  saveSidecar();
+  if (changed) saveSidecar();
   return { code: 200, obj: { ok: true, lm: { url: lmUrl(), model: sidecar.lm.model || null } } };
 };
 console.log(`lm: ${lmUrl()}${sidecar.lm.model ? ` model ${sidecar.lm.model}` : " (model unset, sidecar " + SIDECAR + ")"}`);
@@ -253,7 +256,7 @@ const translateSystem = (genderless) => [
   "Translate what the line does in its scene, not word by word.",
   "Output ONLY the Thai translation of the last line of the user message, on a single line. No quotes, no speaker name, no brackets, no labels, no explanation.",
 ].join("\n");
-const translatePrompt = (manifest, lines, li) => {
+const translatePrompt = (manifest, lines, li, en) => {
   const l = lines[li];
   const cast = manifest.cast || {};
   const genderless = !!(manifest.style && manifest.style.genderless);
@@ -275,7 +278,7 @@ const translatePrompt = (manifest, lines, li) => {
     parts.push("", "Context (after):");
     after.forEach((x, i) => parts.push(`${i + 1}. ${x.speaker || "???"}: ${x.en}`));
   }
-  parts.push("", "Translate the LAST line of this message into Thai. Output only the Thai:", l.en);
+  parts.push("", "Translate the LAST line of this message into Thai. Output only the Thai:", en || l.en);
   return [
     { role: "system", content: translateSystem(genderless) },
     { role: "user", content: parts.join("\n") },
@@ -793,7 +796,7 @@ async function saveAll() {
 }
 // ---- AI translate ----
 async function aiTranslateInner(li) {
-  const j = await aiPost("/lm/translate", { stem: CH.stem, li: li });
+  const j = await aiPost("/lm/translate", { stem: CH.stem, li: li, en: CH.lines[li].en });
   CH.lines[li].th = j.th;
   markDirty(CH.stem);
   const cur = rows.querySelector('.row[data-li="' + li + '"]');
@@ -807,6 +810,7 @@ async function aiTranslate(row) {
   btn.textContent = "…";
   try {
     await aiTranslateInner(li);
+    paintBatch();
   } catch (e) {
     aiErr(e.message);
   }
@@ -830,7 +834,7 @@ async function runBatch() {
   aiRunning = true;
   aiStop = false;
   paintBatch();
-  let done = 0, failed = 0;
+  let done = 0, failed = 0, firstErr = null;
   for (const li of targets) {
     if (aiStop) break;
     status.className = "";
@@ -842,13 +846,14 @@ async function runBatch() {
       done++;
     } catch (e) {
       failed++;
+      if (!firstErr) firstErr = e.message;
     }
     paintBatch();
   }
   aiRunning = false;
   aiStop = false;
   paintBatch();
-  toast("AI done " + done + (failed ? ", failed " + failed : ""), failed && !done ? "err" : "ok");
+  toast("AI done " + done + (failed ? ", failed " + failed + " — first: " + firstErr.slice(0, 120) : ""), failed && !done ? "err" : "ok");
 }
 savebtn.addEventListener("click", saveAll);
 window.addEventListener("beforeunload", (e) => {
@@ -930,7 +935,10 @@ async function summarizeTerm(e) {
   const j = await aiPost("/lm/term", { term: e.term });
   e.sum = j.summary;
   const row = rowByTerm.get(e.term);
-  if (row) row.querySelector(".sumtext").textContent = j.summary;
+  if (row) {
+    row.querySelector(".sumtext").textContent = j.summary;
+    row.dataset.s = (e.term + " " + e.th + " " + (e.sum || "")).toLowerCase();
+  }
 }
 async function summarizeAll() {
   if (sumRunning) { sumStop = true; return; }
@@ -939,7 +947,7 @@ async function summarizeAll() {
   sumRunning = true;
   sumStop = false;
   paintBatch();
-  let done = 0, failed = 0;
+  let done = 0, failed = 0, firstErr = null;
   for (const e of targets) {
     if (sumStop) break;
     status.className = "";
@@ -949,12 +957,13 @@ async function summarizeAll() {
       done++;
     } catch (err) {
       failed++;
+      if (!firstErr) firstErr = err.message;
     }
   }
   sumRunning = false;
   sumStop = false;
   paintBatch();
-  toast("summarized " + done + (failed ? ", failed " + failed : ""), failed && !done ? "err" : "ok");
+  toast("summarized " + done + (failed ? ", failed " + failed + " — first: " + firstErr.slice(0, 120) : ""), failed && !done ? "err" : "ok");
 }
 aibatch.addEventListener("click", summarizeAll);
 paintBatch();
@@ -1001,6 +1010,7 @@ rows.addEventListener("click", async (e) => {
   ai.textContent = "…";
   try {
     await summarizeTerm(entry);
+    paintBatch();
   } catch (err) {
     aiErr(err.message);
   }
@@ -1241,8 +1251,9 @@ const withBody = async (req, res, fn) => {
   let raw;
   try {
     raw = await readBody(req);
-  } catch {
-    return json(res, 413, { ok: false, error: "request body is over 20 MB" });
+  } catch (e) {
+    if (e && e.message === "too-big") return json(res, 413, { ok: false, error: "request body is over 20 MB" });
+    return json(res, 400, { ok: false, error: "request aborted" });
   }
   try {
     const result = await fn(raw);
@@ -1418,11 +1429,14 @@ const server = http.createServer(async (req, res) => {
       try {
         const body = tryParse(raw);
         const stem = body && body.stem;
-        if (!stem || stem.includes("/") || stem.includes("\\") || !stems.has(stem)) return { code: 404, obj: { ok: false, error: "unknown chapter stem" } };
+        if (typeof stem !== "string" || !stem || stem.includes("/") || stem.includes("\\") || !stems.has(stem)) return { code: 404, obj: { ok: false, error: "unknown chapter stem" } };
         const li = body ? body.li : undefined;
+        if (!Number.isInteger(li) || li < 0) return { code: 400, obj: { ok: false, error: "li must be a non-negative integer" } };
         const lines = chapterLines(stem);
-        if (!Number.isInteger(li) || li < 0 || li >= lines.length) return { code: 400, obj: { ok: false, error: `li out of range, the chapter has ${lines.length} lines` } };
-        const th = cleanThai(await lmChat(translatePrompt(readManifest(), lines, li)));
+        if (li >= lines.length) return { code: 400, obj: { ok: false, error: `li out of range, the chapter has ${lines.length} lines` } };
+        const en = body.en;
+        if (en !== undefined && (typeof en !== "string" || !en.trim())) return { code: 400, obj: { ok: false, error: "en must be a non-empty string" } };
+        const th = cleanThai(await lmChat(translatePrompt(readManifest(), lines, li, en)));
         if (!th) return { code: 502, obj: { ok: false, error: "LM Studio returned an empty translation" } };
         return { code: 200, obj: { ok: true, th } };
       } catch (e) {
