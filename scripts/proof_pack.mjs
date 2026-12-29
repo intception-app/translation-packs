@@ -158,8 +158,14 @@ const lmChat = async (messages) => {
   const j = await r.json().catch(() => null);
   if (!r.ok) throw new Error(j && j.error && j.error.message ? j.error.message : `LM Studio returned HTTP ${r.status}`);
   if (!j) throw new Error("LM Studio returned a non-JSON response");
-  const out = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
-  if (typeof out !== "string" || !out.trim()) throw new Error("LM Studio returned an empty completion");
+  const msg = j.choices && j.choices[0] && j.choices[0].message;
+  const out = msg && msg.content;
+  if (typeof out !== "string" || !out.trim()) {
+    if (msg && typeof msg.reasoning_content === "string" && msg.reasoning_content.trim()) {
+      throw new Error(`model ${model} returned only reasoning content — pick a non-reasoning model such as translategemma-12b-it`);
+    }
+    throw new Error("LM Studio returned an empty completion");
+  }
   return out;
 };
 const TERM_SYSTEM = "You help translate a game script into Thai. Given one term and example lines from the game's English script, describe what the term is in this game (a character, place, item, faction, creature, concept). Answer in Thai only: 1-2 sentences, no quotes, no preamble.";
@@ -234,10 +240,13 @@ const lmConfig = (raw) => {
   return { code: 200, obj: { ok: true, lm: { url: lmUrl(), model: sidecar.lm.model || null } } };
 };
 console.log(`lm: ${lmUrl()}${sidecar.lm.model ? ` model ${sidecar.lm.model}` : " (model unset, sidecar " + SIDECAR + ")"}`);
-// translation rules are the build skill's "4. Translate" rules, for target_lang th
-const TRANSLATE_SYSTEM = [
+// translation rules are the build skill's "4. Translate" rules, for target_lang th;
+// style.genderless swaps the gender wording for the build skill's genderless rule
+const translateSystem = (genderless) => [
   "You translate one line of a game script from English into Thai (target_lang th).",
-  "The speaker's gender decides the wording: a male speaker uses ผม/ครับ, a female speaker uses ฉัน/ค่ะ, and a speaker with no known gender (including ???) stays neutral: ฉัน, never ครับ ค่ะ คะ.",
+  genderless
+    ? "Genderless style: no ครับ ค่ะ คะ จ้า จ้ะ นะครับ นะคะ anywhere; first person is ฉัน, never ผม or หนู."
+    : "The speaker's gender decides the wording: a male speaker uses ผม/ครับ, a female speaker uses ฉัน/ค่ะ, and a speaker with no known gender (including ???) stays neutral: ฉัน, never ครับ ค่ะ คะ.",
   "Glossary terms use their exact Thai spelling, given in the prompt.",
   'Keep "?", "…", "—" and quotation marks from the source. Drop the statement full stop and the exclamation mark; the output never ends with "." or "!".',
   "Numerals stay Arabic digits. Acronyms and codes (SPDM, Su-02Be) stay Latin.",
@@ -247,10 +256,11 @@ const TRANSLATE_SYSTEM = [
 const translatePrompt = (manifest, lines, li) => {
   const l = lines[li];
   const cast = manifest.cast || {};
+  const genderless = !!(manifest.style && manifest.style.genderless);
   const winEn = lines.slice(Math.max(0, li - 3), li + 4).map((x) => x.en || "").join("\n");
   const terms = Object.entries(readGlossary()).filter(([k]) => k && winEn.toLowerCase().includes(k.toLowerCase())).map(([k, v]) => `${k}=${v}`);
   const g = cast[l.speaker];
-  const parts = [`Game: ${manifest.name || manifest.id || "?"}`, `Speaker: ${l.speaker || "???"} (gender: ${g === "m" ? "male, uses ผม/ครับ" : g === "f" ? "female, uses ฉัน/ค่ะ" : "unknown, neutral — never ครับ/ค่ะ/คะ"})`];
+  const parts = [`Game: ${manifest.name || manifest.id || "?"}`, genderless ? `Speaker: ${l.speaker || "???"} (genderless style)` : `Speaker: ${l.speaker || "???"} (gender: ${g === "m" ? "male, uses ผม/ครับ" : g === "f" ? "female, uses ฉัน/ค่ะ" : "unknown, neutral — never ครับ/ค่ะ/คะ"})`];
   if (terms.length) parts.push(`Glossary: ${terms.join("; ")}`);
   const before = lines.slice(Math.max(0, li - 3), li);
   if (before.length) {
@@ -267,7 +277,7 @@ const translatePrompt = (manifest, lines, li) => {
   }
   parts.push("", "Translate the LAST line of this message into Thai. Output only the Thai:", l.en);
   return [
-    { role: "system", content: TRANSLATE_SYSTEM },
+    { role: "system", content: translateSystem(genderless) },
     { role: "user", content: parts.join("\n") },
   ];
 };
