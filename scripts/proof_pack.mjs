@@ -340,17 +340,14 @@ const glossaryEntries = () => {
   }
   const stopped = (t) => STOP.has(t.split(/['’]/)[0].toLowerCase());
   const cand = new Map();
-  for (const [t, n] of counts) {
-    if (stopped(t) || lowers.has(t.toLowerCase())) continue;
-    cand.set(t, n);
-  }
+  for (const [t, n] of counts) cand.set(t, n);
   for (const [bg, n] of bigrams) {
     if (n < 2 || bg.split(" ").some(stopped)) continue;
     cand.set(bg, n);
   }
   const entries = Object.entries(glossary).map(([term, th]) => ({ term, th, count: cand.get(term) || 0, ex: true, sum: (sidecar.terms[term] || {}).summary || "" }));
   const seen = new Set(Object.keys(glossary));
-  const rest = [...cand].filter(([t]) => !seen.has(t)).sort((a, b) => b[1] - a[1] || collator.compare(a[0], b[0]));
+  const rest = [...cand].filter(([t]) => !seen.has(t) && !stopped(t) && !lowers.has(t.toLowerCase())).sort((a, b) => b[1] - a[1] || collator.compare(a[0], b[0]));
   for (const [term, count] of rest) entries.push({ term, th: "", count, ex: false, sum: sidecar.terms[term] ? sidecar.terms[term].summary || "" : "" });
   return entries;
 };
