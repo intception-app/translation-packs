@@ -7,7 +7,8 @@
 //   node proof_pack.mjs <pack-folder> [--port N] [--lm http://127.0.0.1:1234/v1]
 // GETs never write. A save touches only <stem>.jsonl, glossary.json or
 // pack.json inside the pack folder, each replaced atomically via its own
-// .<name>.tmp for a few milliseconds. A chapter save tolerates lines whose
+// .<name>.tmp for a few milliseconds; a summary save rewrites the sidecar
+// the same way. A chapter save tolerates lines whose
 // th is empty or missing (a mid-fill chapter saves); the build validator
 // still refuses them at publish. The LM sidecar <pack-folder>.proof.json
 // and its tmp live BESIDE the pack folder, never inside it.
@@ -504,7 +505,8 @@ main.cast .trow { grid-template-columns: minmax(10em, 15em) 3.5em 5em minmax(12e
 #aistatus { font-size: .78em; color: var(--ok); max-width: 24em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #aistatus.err { color: var(--err); }
 .sumcell { display: flex; flex-direction: column; gap: .25em; min-width: 0; }
-.sumtext { font-size: .8em; color: var(--muted); overflow-wrap: anywhere; white-space: pre-wrap; }
+.sumedit { font: inherit; font-size: .8em; line-height: 1.45; color: var(--muted); width: 100%; min-height: 2.4em; padding: .1em .25em; border: 1px solid transparent; border-radius: 4px; background: transparent; resize: vertical; field-sizing: content; }
+.sumedit:hover, .sumedit:focus { border-color: var(--ta-border); background: var(--ta-bg); }
 .sugg { font-size: .74em; color: var(--warn); white-space: nowrap; }
 `;
 // runs before the body renders, so a dark reader never flashes light
@@ -918,7 +920,7 @@ const rowHtml = (e) => '<div class="trow" data-t="' + esc(e.term) + '" data-s="'
   + '<span class="term">' + esc(e.term) + '</span>'
   + '<input class="termth" value="' + esc(e.th) + '" placeholder="Thai spelling">'
   + '<span class="cbadge">' + e.count + '</span>'
-  + '<span class="sumcell"><span class="sumtext">' + esc(e.sum || "") + '</span><span class="rowbtns"><button class="b-ai" title="ask LM Studio what this term is">AI</button>' + (e.ex ? '<button class="b-del" title="drop this key on save">del</button>' : "") + '</span></span>'
+  + '<span class="sumcell"><textarea class="sumedit">' + esc(e.sum || "") + '</textarea><span class="rowbtns"><button class="b-ai" title="ask LM Studio what this term is">AI</button>' + (e.ex ? '<button class="b-del" title="drop this key on save">del</button>' : "") + '</span></span>'
   + '</div>';
 rows.innerHTML = DATA.entries.map(rowHtml).join("");
 const rowByTerm = new Map();
@@ -932,14 +934,19 @@ function paintBatch() {
   aibatch.hidden = !n;
   aibatch.textContent = "summarize all (" + n + ")";
 }
-async function summarizeTerm(e) {
-  const j = await aiPost("/lm/term", { term: e.term });
-  e.sum = j.summary;
+async function commitSummary(e, text) {
+  await aiPost("/save/summary", { kind: "term", key: e.term, summary: text });
+  e.sum = text;
   const row = rowByTerm.get(e.term);
   if (row) {
-    row.querySelector(".sumtext").textContent = j.summary;
+    row.querySelector(".sumedit").value = e.sum;
     row.dataset.s = (e.term + " " + e.th + " " + (e.sum || "")).toLowerCase();
   }
+  paintBatch();
+}
+async function summarizeTerm(e) {
+  const j = await aiPost("/lm/term", { term: e.term });
+  await commitSummary(e, j.summary);
 }
 async function summarizeAll() {
   if (sumRunning) { sumStop = true; return; }
@@ -993,6 +1000,15 @@ function markDirty(row) {
 }
 rows.addEventListener("input", (e) => {
   if (e.target.classList.contains("termth")) markDirty(e.target.closest(".trow"));
+});
+rows.addEventListener("change", async (e) => {
+  if (!e.target.classList.contains("sumedit")) return;
+  const entry = DATA.entries.find((x) => x.term === e.target.closest(".trow").dataset.t);
+  try {
+    await commitSummary(entry, e.target.value);
+  } catch (err) {
+    aiErr(err.message);
+  }
 });
 rows.addEventListener("click", async (e) => {
   const b = e.target.closest(".b-del");
@@ -1086,7 +1102,7 @@ const rowHtml = (s) => '<div class="trow" data-spk="' + esc(s.name) + '"' + (s.g
   + '<span class="spk">' + esc(s.name) + (s.g === "m" || s.g === "f" ? '<b class="g g-' + s.g + '">' + s.g + '</b>' : "") + '</span>'
   + '<span class="cbadge">' + s.count + '</span>'
   + gsel(s.g)
-  + '<span class="sumcell"><span class="sumtext">' + esc(s.sum || "") + '</span><span class="rowbtns"><button class="b-ai" title="ask LM Studio about this speaker">AI</button>' + suggHtml(s) + '</span></span>'
+  + '<span class="sumcell"><textarea class="sumedit">' + esc(s.sum || "") + '</textarea><span class="rowbtns"><button class="b-ai" title="ask LM Studio about this speaker">AI</button>' + suggHtml(s) + '</span></span>'
   + '</div>';
 rows.innerHTML = DATA.speakers.map(rowHtml).join("");
 const rowBySpk = new Map();
@@ -1107,14 +1123,18 @@ function suggest(row, g) {
   sugg.innerHTML = "AI: " + g + ' <button class="b-apply" title="set the gender select to the AI suggestion">apply</button>';
   sugg.hidden = false;
 }
+async function commitSummary(s, text) {
+  await aiPost("/save/summary", { kind: "cast", key: s.name, summary: text });
+  s.sum = text;
+  const row = rowBySpk.get(s.name);
+  if (row) row.querySelector(".sumedit").value = s.sum;
+  paintBatch();
+}
 async function summarizeSpk(s) {
   const j = await aiPost("/lm/speaker", { speaker: s.name });
-  s.sum = j.summary;
+  await commitSummary(s, j.summary);
   const row = rowBySpk.get(s.name);
-  if (row) {
-    row.querySelector(".sumtext").textContent = j.summary;
-    suggest(row, j.gender);
-  }
+  if (row) suggest(row, j.gender);
 }
 async function summarizeAll() {
   if (sumRunning) { sumStop = true; return; }
@@ -1198,12 +1218,22 @@ rows.addEventListener("click", async (e) => {
   delete ai.dataset.busy;
   ai.textContent = "AI";
 });
-rows.addEventListener("change", (e) => {
-  if (!e.target.classList.contains("gsel")) return;
-  const row = e.target.closest(".trow");
-  row.dataset.g = e.target.value;
-  markDirty(row);
-  paintBadge(row);
+rows.addEventListener("change", async (e) => {
+  if (e.target.classList.contains("gsel")) {
+    const row = e.target.closest(".trow");
+    row.dataset.g = e.target.value;
+    markDirty(row);
+    paintBadge(row);
+    return;
+  }
+  if (e.target.classList.contains("sumedit")) {
+    const s = DATA.speakers.find((x) => x.name === e.target.closest(".trow").dataset.spk);
+    try {
+      await commitSummary(s, e.target.value);
+    } catch (err) {
+      aiErr(err.message);
+    }
+  }
 });
 async function saveAll() {
   if (saving || !dirtyN) return;
@@ -1363,6 +1393,23 @@ const saveCast = (raw) => {
   }
   return { code: 200, obj: { ok: true, cast } };
 };
+const saveSummary = (raw) => {
+  const body = tryParse(raw);
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return { code: 400, obj: { ok: false, error: "body must be a JSON object" } };
+  if (body.kind !== "term" && body.kind !== "cast") return { code: 400, obj: { ok: false, error: 'kind must be "term" or "cast"' } };
+  if (typeof body.key !== "string" || !body.key.trim() || body.key.length > 120) return { code: 400, obj: { ok: false, error: "key must be a non-empty string of 120 chars or fewer" } };
+  if (typeof body.summary !== "string" || body.summary.length > 4000) return { code: 400, obj: { ok: false, error: "summary must be a string of 4000 chars or fewer" } };
+  if (body.kind === "term") {
+    if (!body.summary.trim()) delete sidecar.terms[body.key];
+    else sidecar.terms[body.key] = { summary: body.summary };
+  } else {
+    const gender = (sidecar.cast[body.key] || {}).gender;
+    if (!body.summary.trim() && gender === undefined) delete sidecar.cast[body.key];
+    else sidecar.cast[body.key] = gender === undefined ? { summary: body.summary } : { summary: body.summary, gender };
+  }
+  saveSidecar();
+  return { code: 200, obj: { ok: true } };
+};
 const json = (res, code, obj, extra) => {
   res.writeHead(code, Object.assign({ "Content-Type": "application/json; charset=utf-8" }, extra || {}));
   res.end(JSON.stringify(obj));
@@ -1499,6 +1546,11 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/save/cast") {
     if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed, use POST" }, { Allow: "POST" });
     withBody(req, res, saveCast);
+    return;
+  }
+  if (pathname === "/save/summary") {
+    if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed, use POST" }, { Allow: "POST" });
+    withBody(req, res, saveSummary);
     return;
   }
   if (pathname.startsWith("/save/")) {
