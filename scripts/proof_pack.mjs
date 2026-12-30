@@ -2,7 +2,11 @@
 // Proofread and fix a Langception Translation Pack over a local HTTP server:
 // an index of chapters, each chapter its own page (one tab per part),
 // every JSONL line as side-by-side EN | TH. Click a line to edit
-// en/th/speaker/type/part; Ctrl+S writes every dirty chapter back to its
+// en/th/speaker/type/part; clean mode clears the Thai of selected rows for a
+// redo; an AI batch fills the tab's empty rows or re-translates the whole
+// chapter under a progress bar. Rows an AI translation filled carry an AI mark
+// until they are checked, adjusted and proofed. Ctrl+S writes every dirty
+// chapter back to its
 // JSONL file (temp file + rename beside the target).
 //   node proof_pack.mjs <pack-folder> [--port N] [--lm http://127.0.0.1:1234/v1]
 // GETs never write. A save touches only <stem>.jsonl, glossary.json,
@@ -97,10 +101,12 @@ const loadIndex = () => {
   const chapters = files.map((f) => {
     const stem = f.replace(/\.jsonl$/, "");
     const meta = chapterMeta(manifest, stem);
-    const count = fs.readFileSync(path.join(dirAbs, f), "utf8").split(/\r?\n/).filter((s) => s.trim()).length;
-    return { stem, title_en: meta.title_en, title_th: meta.title_th, game_version: meta.game_version, count };
+    const lines = chapterLines(stem);
+    const count = lines.length;
+    const translated = lines.filter((l) => (l.th || "").trim()).length;
+    return { stem, title_en: meta.title_en, title_th: meta.title_th, game_version: meta.game_version, count, translated };
   });
-  return { manifest, chapters, total: chapters.reduce((a, c) => a + c.count, 0) };
+  return { manifest, chapters, total: chapters.reduce((a, c) => a + c.count, 0), translatedTotal: chapters.reduce((a, c) => a + c.translated, 0) };
 };
 const loadChapter = (stem) => {
   const manifest = readManifest();
@@ -121,7 +127,6 @@ for (const c of chapters) console.log(`  ${c.stem.padEnd(20)} ${c.lines.length} 
 // ---- LM Studio ----
 const LM_DEFAULT = "http://127.0.0.1:1234/v1";
 const SIDECAR = path.join(dirAbs, "proof.json");
-// the notes used to live beside the pack folder; bring an old file in
 const OLD_SIDECAR = dirAbs + ".proof.json";
 if (fs.existsSync(OLD_SIDECAR)) {
   if (fs.existsSync(SIDECAR)) console.log(`notes: ${SIDECAR} kept, ${OLD_SIDECAR} left in place`);
@@ -131,7 +136,7 @@ if (fs.existsSync(OLD_SIDECAR)) {
   }
 }
 const sidecar = (() => {
-  if (!fs.existsSync(SIDECAR)) return { lm: {}, terms: {}, cast: {} };
+  if (!fs.existsSync(SIDECAR)) return { lm: {}, terms: {}, cast: {}, proof: {} };
   let j;
   try {
     j = JSON.parse(fs.readFileSync(SIDECAR, "utf8"));
@@ -139,7 +144,7 @@ const sidecar = (() => {
     console.error(`sidecar ${SIDECAR} does not parse: ${e.message}`);
     process.exit(1);
   }
-  return { lm: j.lm || {}, terms: j.terms || {}, cast: j.cast || {} };
+  return { lm: j.lm || {}, terms: j.terms || {}, cast: j.cast || {}, ignored: j.ignored || {}, proof: j.proof || {} };
 })();
 const saveSidecar = () => atomicWrite("proof.json", JSON.stringify(sidecar, null, 2) + "\n");
 const lmUrl = () => lmArg || sidecar.lm.url || LM_DEFAULT;
@@ -176,22 +181,25 @@ const lmChat = async (messages) => {
   }
   return out;
 };
-const TERM_SYSTEM = "You help analyze game terminology for translating a game script into Thai. Given one term and example lines from the game's English script, clearly identify what it is (e.g., character, place, item, faction, creature, skill, or concept) and summarize its meaning, function, or role within the game based on the context. Answer in English only: 1-2 clear sentences, no quotes, no preamble.";
-const SPEAKER_SYSTEM = 'You help analyze characters for translating a game script into Thai. Given a character\'s own lines and lines that mention them, analyze their personality, gender, and speaking style (tone, formality, emotional traits, and notable speech patterns) to guide natural Thai dialogue translation. Answer with strict JSON only, no markdown fences: {"summary": "...", "gender": "m" or "f" or null}. The "summary" value MUST be in English, 2-3 clear sentences describing the character\'s traits and how they speak. gender is the character\'s gender as far as the lines show; null when unclear.';
+const TERM_SYSTEM = "You are a game lore analyst building a glossary. Given one term and example lines from the game's English script, concisely state its category (character, place, item, faction, creature, skill, or concept) and its meaning or role within the game based on the context. Write strictly in English only (do not use Thai or any other language): 1-2 direct sentences, no quotes, no preamble, avoid overly tentative phrasing like 'appears to be' unless truly ambiguous.";
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const SPEAKER_SYSTEM = 'You are a literary and dialogue analyst preparing character notes for game localization. Given a character\'s own lines and lines that mention them, analyze their personality, gender, and speaking style. Answer with strict JSON only, no markdown fences: {"summary": "...", "gender": "m" or "f" or null}. The "summary" value MUST be written strictly in English (no Thai or other languages), 2-3 concise sentences covering: (1) core personality and attitude toward others, (2) speech tone and formality (e.g., calm, blunt, formal, sarcastic, playful), and (3) how their politeness level and pronouns should be handled in translation (describe strictly in English, e.g., polite particles, casual/blunt phrasing, respectful toward superiors). gender is the character\'s gender as far as the lines show; null when unclear.';
 const lmTerm = async (body) => {
   const term = body && body.term;
   if (typeof term !== "string" || !term.trim()) return { code: 400, obj: { ok: false, error: "term must be a non-empty string" } };
   if (term.length > 120) return { code: 400, obj: { ok: false, error: "term is over 120 chars" } };
-  const needle = term.toLowerCase();
+  const wordRe = new RegExp("\\b" + escRe(term) + "\\b");
+  const lowerRe = new RegExp("\\b" + escRe(term) + "\\b", "i");
+  const lines = loadPack().chapters.flatMap((c) => c.lines);
   const ex = [];
-  outer: for (const c of loadPack().chapters) {
-    for (const l of c.lines) {
-      if ((l.en || "").toLowerCase().includes(needle)) {
-        ex.push(l.en);
-        if (ex.length >= 30) break outer;
-      }
-    }
-  }
+  const take = (l) => { if (ex.length < 30 && !ex.includes(l.en)) ex.push(l.en); };
+  // pick examples the way a person would: the term as a name first, loose matches last,
+  // so "Prima" the character is not buried under 30 hits of "primary" and "primal"
+  for (const l of lines) { if (ex.length >= 12) break; if (l.speaker === term) take(l); }
+  for (const l of lines) { if (ex.length >= 18) break; if (l.speaker && l.speaker !== term && wordRe.test(l.speaker)) take(l); }
+  for (const l of lines) { if (ex.length >= 30) break; if (wordRe.test(l.en || "")) take(l); }
+  if (ex.length < 12) for (const l of lines) { if (ex.length >= 30) break; if (lowerRe.test(l.en || "")) take(l); }
+  if (!ex.length) for (const l of lines) { if (ex.length >= 30) break; if ((l.en || "").toLowerCase().includes(term.toLowerCase())) take(l); }
   const user = [`Game: ${packLabel()}`, `Term: ${term}`, "", ex.length ? `English lines that mention it (first ${ex.length}):` : "No example lines mention it in this pack.", ...ex.map((s, i) => `${i + 1}. ${s}`), "", `In 1-2 sentences of Thai, what is "${term}" in this game?`].join("\n");
   const summary = (await lmChat([{ role: "system", content: TERM_SYSTEM }, { role: "user", content: user }])).trim();
   sidecar.terms[term] = { summary };
@@ -219,7 +227,12 @@ const lmSpeaker = async (body) => {
   const needle = speaker.toLowerCase();
   const spoken = lines.filter((l) => l.speaker === speaker).slice(0, 40);
   const mentions = [];
+  const wordRe = new RegExp("\\b" + escRe(speaker) + "\\b");
   for (const l of lines) {
+    if (mentions.length >= 20) break;
+    if (l.speaker !== speaker && wordRe.test(l.en || "")) mentions.push(l.en);
+  }
+  if (!mentions.length) for (const l of lines) {
     if (mentions.length >= 20) break;
     if (l.speaker !== speaker && (l.en || "").toLowerCase().includes(needle)) mentions.push(l.en);
   }
@@ -251,15 +264,15 @@ const lmConfig = (raw) => {
   return { code: 200, obj: { ok: true, lm: { url: lmUrl(), model: sidecar.lm.model || null } } };
 };
 console.log(`lm: ${lmUrl()}${sidecar.lm.model ? ` model ${sidecar.lm.model}` : " (model unset, notes " + SIDECAR + ")"}`);
-// translation rules are the build skill's "4. Translate" rules, for target_lang th;
-// style.genderless swaps the gender wording for the build skill's genderless rule
+
 const translateSystem = (genderless) => [
   "You translate one line of a game script from English into Thai (target_lang th).",
   genderless
     ? "Genderless style: no ครับ ค่ะ คะ จ้า จ้ะ นะครับ นะคะ anywhere; first person is ฉัน, never ผม or หนู."
-    : "The speaker's gender decides the wording: a male speaker uses ผม/ครับ, a female speaker uses ฉัน/ค่ะ, and a speaker with no known gender (including ???) stays neutral: ฉัน, never ครับ ค่ะ คะ.",
+    : "Match pronouns and sentence-ending particles to the speaker's personality, character profile, and the emotional tone of the scene. Do NOT force polite particles (ครับ, ค่ะ, คะ) just because a character's gender is male or female—only use them when the character is genuinely polite, formal, or speaking respectfully in that context.",
   "Glossary terms use their exact Thai spelling, given in the prompt.",
   'Keep "?", "!", "?!", "!!", "...", "…", "—" and quotation marks from the source, same form and same count. Drop only the statement full stop; a trailing "?" or "!" never disappears and the output never ends with ".".',
+  'A line whose text is only punctuation or symbols (like "...", "?!", "***") has nothing to translate: output it unchanged.',
   "Numerals stay Arabic digits. Acronyms and codes (SPDM, Su-02Be) stay Latin.",
   "Translate what the line does in its scene, not word by word.",
   "Output ONLY the Thai translation of the last line of the user message, on a single line. No quotes, no speaker name, no brackets, no labels, no explanation.",
@@ -269,6 +282,7 @@ const translateTitleSystem = [
   "Translate the title as a title: concise, a single line, no politeness particles (ครับ ค่ะ คะ จ้า จ้ะ), no quotation marks.",
   "Glossary terms use their exact Thai spelling, given in the prompt.",
   'Keep "?", "!", "?!", "!!", "...", "…", "—" and quotation marks from the source, same form and same count. Drop only the statement full stop; a trailing "?" or "!" never disappears and the output never ends with ".".',
+  'A line whose text is only punctuation or symbols (like "...", "?!", "***") has nothing to translate: output it unchanged.',
   "Numerals stay Arabic digits. Keep \"·\" separators.",
   "Output ONLY the Thai translation of the title, on a single line. No quotes, no brackets, no labels, no explanation.",
 ].join("\n");
@@ -276,9 +290,9 @@ const translatePrompt = (manifest, meta, lines, li, en) => {
   const l = lines[li];
   if (l.type === "title") {
     const titleEn = en || l.en;
-    const terms = Object.entries(readGlossary()).filter(([k]) => k && titleEn.toLowerCase().includes(k.toLowerCase())).map(([k, v]) => `${k}=${v}`);
+    const hits = glossaryHits(titleEn);
     const parts = [`Game: ${manifest.name || manifest.id || "?"}`, `Kind: ${l.part ? "part" : "chapter"} title card`];
-    if (terms.length) parts.push(`Glossary: ${terms.join("; ")}`);
+    if (hits.length) parts.push(`Glossary: ${hits.map(([k, v]) => `${k}=${v}`).join("; ")}`);
     const known = [meta.title_th, meta.subtitle_th].filter((t) => typeof t === "string" && t.trim());
     if (known.length) parts.push(`Existing titles for this chapter, match their style: ${known.join("; ")}`);
     parts.push("", "Translate this title into Thai. Output only the Thai:", titleEn);
@@ -287,9 +301,18 @@ const translatePrompt = (manifest, meta, lines, li, en) => {
   const cast = manifest.cast || {};
   const genderless = !!(manifest.style && manifest.style.genderless);
   const winEn = lines.slice(Math.max(0, li - 3), li + 4).map((x) => x.en || "").join("\n");
-  const terms = Object.entries(readGlossary()).filter(([k]) => k && winEn.toLowerCase().includes(k.toLowerCase())).map(([k, v]) => `${k}=${v}`);
-  const g = cast[l.speaker];
-  const parts = [`Game: ${manifest.name || manifest.id || "?"}`, genderless ? `Speaker: ${l.speaker || "???"} (genderless style)` : `Speaker: ${l.speaker || "???"} (gender: ${g === "m" ? "male, uses ผม/ครับ" : g === "f" ? "female, uses ฉัน/ค่ะ" : "unknown, neutral — never ครับ/ค่ะ/คะ"})`];
+  const terms = glossaryHits(winEn);
+  const speakerInfo = cast[l.speaker];
+  const g = typeof speakerInfo === "string" ? speakerInfo : speakerInfo?.gender;
+  const profile = typeof speakerInfo === "object" ? speakerInfo?.summary : null;
+  
+  const parts = [
+    `Game: ${manifest.name || manifest.id || "?"}`,
+    genderless
+      ? `Speaker: ${l.speaker || "???"} (genderless style)`
+      : `Speaker: ${l.speaker || "???"} (gender: ${g === "m" ? "male" : g === "f" ? "female" : "unknown, neutral — never ครับ/ค่ะ/คะ"})`,
+  ];
+  if (profile) parts.push(`Speaker profile: ${profile}`);
   if (terms.length) parts.push(`Glossary: ${terms.join("; ")}`);
   const before = lines.slice(Math.max(0, li - 3), li);
   if (before.length) {
@@ -334,6 +357,26 @@ const readGlossary = () => {
     throw new Error(`glossary.json does not parse: ${e.message}`);
   }
 };
+// glossary terms whose key occurs in the text, longest key first so "Alpha Two" wins over "Alpha"
+const glossaryHits = (text) => {
+  const t = (text || "").toLowerCase();
+  return Object.entries(readGlossary())
+    .filter(([k, v]) => k && v && String(v).trim() && t.includes(k.toLowerCase()))
+    .sort((a, b) => b[0].length - a[0].length);
+};
+// the model must not leave a glossary term untranslated: any key that survived
+// into the Thai output is replaced with its gloss (a weak model ignores the prompt)
+const applyGlossary = (th, hits) => {
+  let t = th;
+  const applied = [];
+  // \b only where the key touches a word char, so "Alpha" never eats into "Alphas"
+  for (const [k, v] of hits) {
+    const re = new RegExp((/\w/.test(k[0]) ? "\\b" : "") + k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + (/\w$/.test(k) ? "\\b" : ""), "gi");
+    const next = t.replace(re, () => v);
+    if (next !== t) { t = next; applied.push(k); }
+  }
+  return { th: t, applied };
+};
 const STOP = new Set("i the a an and but or if so he she it they we you what who when where why how yes no okay ok chapter part episode".split(" "));
 const TOKEN = /(?:[A-Z][A-Za-z0-9]*(?:[-'’][A-Za-z0-9]+)*)/g;
 const LOWER_TOKEN = /(?:[a-z][A-Za-z0-9]*(?:[-'’][A-Za-z0-9]+)*)/g;
@@ -343,17 +386,24 @@ const glossaryEntries = () => {
   const counts = new Map();
   const lowers = new Map();
   const bigrams = new Map();
+  const perCh = new Map(); // term -> { stem: occurrences in that chapter }
+  const bump = (term, stem, n) => {
+    const m = perCh.get(term) || {};
+    m[stem] = (m[stem] || 0) + n;
+    perCh.set(term, m);
+  };
   for (const c of chapters) {
     for (const l of c.lines) {
       const en = l.en || "";
       if (!en) continue;
       for (const m of en.matchAll(LOWER_TOKEN)) lowers.set(m[0].toLowerCase(), (lowers.get(m[0].toLowerCase()) || 0) + 1);
       const toks = [...en.matchAll(TOKEN)];
-      for (const m of toks) counts.set(m[0], (counts.get(m[0]) || 0) + 1);
+      for (const m of toks) { counts.set(m[0], (counts.get(m[0]) || 0) + 1); bump(m[0], c.stem, 1); }
       for (let i = 0; i + 1 < toks.length; i++) {
         if (!/^\s*$/.test(en.slice(toks[i].index + toks[i][0].length, toks[i + 1].index))) continue;
         const bg = toks[i][0] + " " + toks[i + 1][0];
         bigrams.set(bg, (bigrams.get(bg) || 0) + 1);
+        bump(bg, c.stem, 1);
       }
     }
   }
@@ -364,15 +414,22 @@ const glossaryEntries = () => {
     if (n < 2 || bg.split(" ").some(stopped)) continue;
     cand.set(bg, n);
   }
+  // \b only where the key touches a word char, so a key like "Ms." still matches "Ms. Grace"
+  const reKey = (term) => new RegExp((/\w/.test(term[0]) ? "\\b" : "") + term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + (/\w$/.test(term) ? "\\b" : ""), "g");
   const entries = Object.entries(glossary).map(([term, th]) => {
-    const re = new RegExp("\\b" + term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "g");
+    const re = reKey(term);
     let count = 0;
-    for (const c of chapters) for (const l of c.lines) if (l.en) count += [...l.en.matchAll(re)].length;
-    return { term, th, count, ex: true, sum: (sidecar.terms[term] || {}).summary || "" };
+    const chs = {}; // existing keys count by regex; the harvest map above would double-count them
+    for (const c of chapters) {
+      let cn = 0;
+      for (const l of c.lines) if (l.en) cn += [...l.en.matchAll(re)].length;
+      if (cn) { chs[c.stem] = cn; count += cn; }
+    }
+    return { term, th, count, chs, ex: true, sum: (sidecar.terms[term] || {}).summary || "" };
   });
   const seen = new Set(Object.keys(glossary));
   const rest = [...cand].filter(([t]) => !seen.has(t) && !stopped(t) && !lowers.has(t.toLowerCase())).sort((a, b) => b[1] - a[1] || collator.compare(a[0], b[0]));
-  for (const [term, count] of rest) entries.push({ term, th: "", count, ex: false, sum: sidecar.terms[term] ? sidecar.terms[term].summary || "" : "" });
+  for (const [term, count] of rest) if (!sidecar.ignored[term]) entries.push({ term, th: "", count, chs: perCh.get(term) || {}, ex: false, sum: sidecar.terms[term] ? sidecar.terms[term].summary || "" : "" });
   return entries;
 };
 const speakerRows = () => {
@@ -415,135 +472,213 @@ const escHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<"
 const CSS = `${fontCss}
 :root {
   color-scheme: light;
-  --bg: #fff; --fg: #2b2b2b; --muted: #888; --faint: #999; --fainter: #bbb;
-  --border: #e2e2e2; --border-soft: #eee; --border-row: #f2f2f2;
-  --nav-bg: #fff;
-  --surface: #fafafa; --surface-hover: #efefef;
-  --btn-border: #ddd; --btn-fg: #444;
-  --input-bg: #fff; --input-border: #ddd;
-  --row-alt: #fafafa; --row-hover: #eef4fb; --row-edit: #fdf6e3;
-  --save-bg: #eaf2fb; --save-border: #93b4d8; --save-fg: #1d4e89; --save-hover: #dce9f7;
-  --ok: #15803d; --warn: #b45309; --err: #dc2626;
-  --spk-bg: #f0f0f0; --spk-fg: #444;
-  --g-m: #6e8fb0; --g-f: #b07f9d;
-  --ty-fg: #999; --ty-border: #e3e3e3;
-  --ta-bg: #fff; --ta-border: #cbd5e1;
-  --link: #1d4e89;
-  --tab-on-bg: #eef2f7; --tab-on-border: #93b4d8; --tab-on-fg: #1d4e89;
+  --bg: #f8fafc; --fg: #0f172a; --muted: #64748b; --faint: #94a3b8; --fainter: #cbd5e1;
+  --border: #e2e8f0; --border-soft: #f1f5f9; --border-row: #e2e8f0;
+  --nav-bg: rgba(255, 255, 255, 0.88);
+  --surface: #ffffff; --surface-hover: #f1f5f9;
+  --btn-border: #cbd5e1; --btn-fg: #334155;
+  --input-bg: #ffffff; --input-border: #cbd5e1;
+  --row-alt: #f8fafc; --row-hover: #eff6ff; --row-edit: #fffbeb;
+  --save-bg: #2563eb; --save-border: #1d4ed8; --save-fg: #ffffff; --save-hover: #1d4ed8;
+  --ok: #059669; --ok-soft: #ecfdf5; --warn: #d97706; --warn-soft: #fffbeb; --err: #dc2626; --err-soft: #fef2f2;
+  --spk-bg: #f1f5f9; --spk-fg: #334155;
+  --g-m: #3b82f6; --g-f: #ec4899;
+  --ty-fg: #64748b; --ty-border: #cbd5e1;
+  --ta-bg: #ffffff; --ta-border: #94a3b8;
+  --link: #2563eb;
+  --tab-on-bg: #eff6ff; --tab-on-border: #93c5fd; --tab-on-fg: #1d4ed8;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-md: 0 6px 20px rgba(15, 23, 42, 0.08);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg: #14171c; --fg: #d8d6d0; --muted: #8f95a1; --faint: #747b87; --fainter: #565d68;
-  --border: #2b313b; --border-soft: #242a33; --border-row: #1e232b;
-  --nav-bg: #181c22;
-  --surface: #1d222a; --surface-hover: #262c36;
-  --btn-border: #3a424e; --btn-fg: #c6cad2;
-  --input-bg: #161a20; --input-border: #3a424e;
-  --row-alt: #181c23; --row-hover: #20304a; --row-edit: #2e2a1a;
-  --save-bg: #1f3a5f; --save-border: #41628c; --save-fg: #aecdf2; --save-hover: #264a78;
-  --ok: #3fb950; --warn: #d29922; --err: #f85149;
-  --spk-bg: #272d37; --spk-fg: #c6cad2;
-  --g-m: #5d7fa5; --g-f: #a2719a;
-  --ty-fg: #8f95a1; --ty-border: #3a424e;
-  --ta-bg: #10141a; --ta-border: #3a424e;
-  --link: #8ab4f8;
-  --tab-on-bg: #262c36; --tab-on-border: #4d5a6e; --tab-on-fg: #eceae5;
+  --bg: #0b1120; --fg: #e2e8f0; --muted: #94a3b8; --faint: #64748b; --fainter: #475569;
+  --border: #1e293b; --border-soft: #1e293b; --border-row: #1e293b;
+  --nav-bg: rgba(11, 17, 32, 0.88);
+  --surface: #131c31; --surface-hover: #1e293b;
+  --btn-border: #334155; --btn-fg: #e2e8f0;
+  --input-bg: #0f172a; --input-border: #334155;
+  --row-alt: #10182b; --row-hover: #172554; --row-edit: #2b2410;
+  --save-bg: #3b82f6; --save-border: #2563eb; --save-fg: #ffffff; --save-hover: #2563eb;
+  --ok: #34d399; --ok-soft: rgba(16, 185, 129, 0.12); --warn: #fbbf24; --warn-soft: rgba(245, 158, 11, 0.12); --err: #f87171; --err-soft: rgba(239, 68, 68, 0.12);
+  --spk-bg: #1e293b; --spk-fg: #e2e8f0;
+  --g-m: #60a5fa; --g-f: #f472b6;
+  --ty-fg: #94a3b8; --ty-border: #475569;
+  --ta-bg: #0b1120; --ta-border: #475569;
+  --link: #60a5fa;
+  --tab-on-bg: #172554; --tab-on-border: #3b82f6; --tab-on-fg: #bfdbfe;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.45);
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html { scroll-behavior: smooth; }
-body { margin: 0; font-family: 'Sarabun', 'Leelawadee UI', 'Segoe UI', Tahoma, sans-serif; font-size: var(--fs, 14px); line-height: 1.5; color: var(--fg); background: var(--bg); }
-header { padding: 1.2em 1.5em .4em; }
-h1 { margin: 0; font-size: 1.4em; }
-h1 .stem { color: var(--faint); font-weight: 400; font-size: .78em; margin-right: .5em; }
-.sub { color: var(--muted); margin: .2em 0 0; font-size: .85em; }
-.ct { color: var(--muted); margin: .12em 0 0; }
-.cv { color: var(--faint); margin: .12em 0 .4em; font-size: .82em; }
-nav { position: sticky; top: 0; z-index: 5; background: var(--nav-bg); border-bottom: 1px solid var(--border); padding: .5em 1.5em .6em; display: flex; flex-wrap: wrap; gap: .45em; align-items: center; }
-nav .grow { flex: 1 1 0; }
-nav .c { border: 1px solid var(--btn-border); background: var(--surface); border-radius: 6px; padding: .22em .55em; font: inherit; font-size: .8em; cursor: pointer; color: var(--btn-fg); text-decoration: none; }
-nav .c:hover { background: var(--surface-hover); }
-nav .c .t { color: var(--muted); max-width: 15em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
-nav .c i { font-style: normal; color: var(--faint); margin-left: .3em; font-size: .92em; }
-.fs { display: inline-flex; align-items: center; gap: .12em; }
-.fs .fsv { color: var(--muted); font-size: .8em; min-width: 1.4em; text-align: center; }
-#q { font: inherit; flex: 1 1 15em; max-width: 22em; padding: .28em .6em; border: 1px solid var(--input-border); border-radius: 6px; background: var(--input-bg); color: var(--fg); }
-#count { color: var(--muted); font-size: .8em; white-space: nowrap; }
-#savebtn { font: inherit; font-size: .8em; border: 1px solid var(--save-border); background: var(--save-bg); border-radius: 6px; padding: .22em .8em; cursor: pointer; color: var(--save-fg); }
-#savebtn:hover { background: var(--save-hover); }
-#status { font-size: .78em; color: var(--warn); white-space: nowrap; }
-#status.ok { color: var(--ok); }
-#status.err { color: var(--err); }
+body { margin: 0; font-family: 'Sarabun', 'Leelawadee UI', 'Segoe UI', Tahoma, sans-serif; font-size: var(--fs, 14px); line-height: 1.55; color: var(--fg); background: var(--bg); }
+
+/* App Shell & 2-tier Sticky Header */
+#top { position: sticky; top: 0; z-index: 30; background: var(--nav-bg); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border); box-shadow: var(--shadow-sm); }
+.topbar, .toolbar { max-width: 1480px; margin: 0 auto; padding: .5em 1.5em; display: flex; flex-wrap: wrap; gap: .5em; align-items: center; }
+.toolbar { border-top: 1px solid var(--border-soft); padding-top: .45em; padding-bottom: .5em; }
+.grow { flex: 1 1 0; }
+.btn { border: 1px solid var(--btn-border); background: var(--surface); border-radius: 8px; padding: .28em .72em; font: inherit; font-size: .82em; font-weight: 500; cursor: pointer; color: var(--btn-fg); text-decoration: none; display: inline-flex; align-items: center; gap: .3em; transition: background .12s, border-color .12s, color .12s; white-space: nowrap; }
+.btn:hover { background: var(--surface-hover); border-color: var(--faint); }
+.btn.on { background: var(--tab-on-bg); border-color: var(--tab-on-border); color: var(--tab-on-fg); font-weight: 700; }
+.btn.primary { border-color: var(--save-border); background: var(--save-bg); color: var(--save-fg); font-weight: 700; box-shadow: var(--shadow-sm); }
+.btn.primary:hover { background: var(--save-hover); }
+.btn.danger { border-color: var(--err); color: var(--err); background: var(--err-soft); }
+.btn.danger:hover { filter: brightness(0.95); }
+.btn.ai { border-color: var(--tab-on-border); color: var(--link); background: var(--tab-on-bg); }
+.btn.ai:hover { filter: brightness(0.96); }
+.fs { display: inline-flex; align-items: center; gap: .1em; background: var(--surface); border: 1px solid var(--btn-border); border-radius: 8px; padding: .08em; }
+.fs .btn { border: 0; padding: .2em .48em; background: transparent; }
+.fs .fsv { color: var(--muted); font-size: .78em; min-width: 1.6em; text-align: center; font-variant-numeric: tabular-nums; }
+.sep { width: 1px; height: 18px; background: var(--border); margin: 0 .15em; }
+
+/* Page Header */
+header { padding: 1.35em 1.5em .5em; max-width: 1480px; margin: 0 auto; }
+h1 { margin: 0; font-size: 1.5em; font-weight: 700; letter-spacing: -0.015em; display: flex; flex-wrap: wrap; align-items: center; gap: .45em; }
+h1 .stem { color: var(--link); background: var(--tab-on-bg); border: 1px solid var(--tab-on-border); border-radius: 6px; font-weight: 700; font-size: .62em; padding: .12em .5em; font-family: var(--mono); }
+.sub, .ct { color: var(--muted); margin: .25em 0 0; font-size: .92em; }
+.cv { color: var(--faint); margin: .25em 0 .1em; font-size: .82em; display: flex; flex-wrap: wrap; gap: .5em; align-items: center; }
+main { padding: 0 1.5em 5em; max-width: 1480px; margin: 0 auto; }
+
+/* Controls & Search */
+#q { font: inherit; font-size: .85em; flex: 1 1 14em; max-width: 24em; padding: .32em .75em; border: 1px solid var(--input-border); border-radius: 8px; background: var(--input-bg); color: var(--fg); transition: border-color .15s, box-shadow .15s; }
+#q:focus { outline: none; border-color: var(--link); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14); }
+#count { color: var(--muted); font-size: .8em; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#status { font-size: .8em; font-weight: 600; color: var(--warn); white-space: nowrap; padding: .15em .5em; border-radius: 6px; }
+#status.ok { color: var(--ok); background: var(--ok-soft); }
+#status.err { color: var(--err); background: var(--err-soft); }
+#status.unsaved { background: var(--warn-soft); }
 #status.unsaved::before { content: "\\25CF "; }
-main { padding: 0 1.5em 4em; }
-.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(19em, 1fr)); gap: .7em; padding-top: 1.2em; }
-.card { display: flex; flex-direction: column; gap: .15em; border: 1px solid var(--border); background: var(--surface); border-radius: 8px; padding: .7em .9em; text-decoration: none; color: var(--fg); }
-.card:hover { background: var(--surface-hover); border-color: var(--btn-border); }
-.card .stem { color: var(--link); font-size: .85em; font-weight: 700; }
-.card .t-en { font-weight: 700; }
-.card .t-th { color: var(--muted); overflow-wrap: anywhere; }
-.card .cv { color: var(--faint); font-size: .8em; margin: 0; }
-.card i { font-style: normal; color: var(--muted); font-size: .78em; margin-top: .15em; }
-#tabs { display: flex; flex-wrap: wrap; gap: .4em; padding: 1em 0 .8em; border-bottom: 1px solid var(--border-soft); }
-.tab { font: inherit; font-size: .8em; border: 1px solid var(--btn-border); background: var(--surface); color: var(--btn-fg); border-radius: 6px; padding: .22em .7em; cursor: pointer; }
-.tab i { font-style: normal; color: var(--faint); margin-left: .3em; font-size: .92em; }
+#onlyemptywrap, #onlyaiwrap, #aiallwrap { display: inline-flex; align-items: center; gap: .3em; font-size: .82em; color: var(--muted); cursor: pointer; white-space: nowrap; padding: .24em .5em; border-radius: 6px; border: 1px solid transparent; }
+#onlyemptywrap:hover, #onlyaiwrap:hover, #aiallwrap:hover { background: var(--surface-hover); color: var(--fg); border-color: var(--border); }
+#onlyemptywrap input, #onlyaiwrap input, #aiallwrap input { accent-color: var(--link); margin: 0; }
+#aiallwrap input { accent-color: var(--err); }
+.pill { display: inline-flex; align-items: center; gap: .4em; font-size: .8em; font-weight: 500; color: var(--muted); padding: .22em .6em; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); white-space: nowrap; }
+.pill .dot { width: .58em; height: .58em; border-radius: 999px; background: var(--fainter); }
+.pill .dot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.18); }
+#lmmodel { font: inherit; font-size: .8em; max-width: 14em; padding: .25em .5em; border: 1px solid var(--input-border); border-radius: 8px; background: var(--input-bg); color: var(--fg); }
+#chsel { font: inherit; font-size: .85em; max-width: 17em; padding: .3em .6em; border: 1px solid var(--input-border); border-radius: 8px; background: var(--input-bg); color: var(--fg); }
+#aistatus { font-size: .78em; font-weight: 600; color: var(--ok); max-width: 22em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#aistatus.err { color: var(--err); }
+
+/* Progress Bar */
+#prog { position: relative; height: 26px; background: var(--surface-hover); border-top: 1px solid var(--border); overflow: hidden; }
+#progfill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: var(--link); opacity: .22; transition: width .2s ease; }
+#progtext { position: relative; z-index: 1; display: block; line-height: 26px; padding: 0 1.5em; max-width: 1480px; margin: 0 auto; font-size: .78em; font-weight: 700; color: var(--fg); white-space: nowrap; }
+
+/* Index Dashboard */
+.stats-bar { display: grid; grid-template-columns: repeat(auto-fit, minmax(11em, 1fr)); gap: .8em; margin-top: 1em; }
+.stat-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: .85em 1.1em; box-shadow: var(--shadow-sm); }
+.stat-card .lbl { font-size: .76em; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; font-weight: 600; }
+.stat-card .val { font-size: 1.45em; font-weight: 700; margin-top: .1em; font-variant-numeric: tabular-nums; }
+.pbar { height: 6px; background: var(--border); border-radius: 999px; overflow: hidden; margin-top: .5em; }
+.pbar > i { display: block; height: 100%; background: var(--ok); border-radius: 999px; transition: width .25s ease; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(20.5em, 1fr)); gap: .9em; padding-top: 1.2em; }
+.card { display: flex; flex-direction: column; gap: .25em; border: 1px solid var(--border); background: var(--surface); border-radius: 12px; padding: 1em 1.15em; text-decoration: none; color: var(--fg); box-shadow: var(--shadow-sm); transition: transform .12s, border-color .12s, box-shadow .12s; }
+.card:hover { transform: translateY(-2px); border-color: var(--link); box-shadow: var(--shadow-md); }
+.card-top { display: flex; justify-content: space-between; align-items: center; gap: .5em; }
+.card .stem { color: var(--link); font-size: .78em; font-weight: 700; font-family: var(--mono); background: var(--tab-on-bg); padding: .1em .45em; border-radius: 5px; }
+.card .cv { color: var(--faint); font-size: .75em; margin: 0; font-family: var(--mono); }
+.card .t-en { font-weight: 700; font-size: 1.05em; margin-top: .25em; }
+.card .t-th { color: var(--muted); overflow-wrap: anywhere; font-size: .92em; }
+.card-foot { display: flex; justify-content: space-between; align-items: center; font-size: .78em; color: var(--muted); margin-top: .5em; font-variant-numeric: tabular-nums; }
+.card-foot b { color: var(--fg); }
+
+/* Tabs */
+#tabs { display: flex; flex-wrap: wrap; gap: .4em; padding: 1em 0 .85em; border-bottom: 1px solid var(--border); align-items: center; }
+.tab { font: inherit; font-size: .82em; font-weight: 500; border: 1px solid var(--btn-border); background: var(--surface); color: var(--btn-fg); border-radius: 999px; padding: .26em .85em; cursor: pointer; transition: background .12s, border-color .12s; }
+.tab:hover { background: var(--surface-hover); }
+.tab i { font-style: normal; color: var(--faint); margin-left: .35em; font-size: .9em; font-variant-numeric: tabular-nums; }
 .tab.on { background: var(--tab-on-bg); border-color: var(--tab-on-border); color: var(--tab-on-fg); font-weight: 700; }
-.tab.on i { color: inherit; }
-#rows { padding-top: .4em; }
-.row { display: grid; grid-template-columns: 3.2em 10.5em 1fr 1fr; gap: 0 1.1em; padding: .3em .2em; border-bottom: 1px solid var(--border-row); }
-#rows .row:nth-child(even) { background: var(--row-alt); }
-#rows .row.editing { background: var(--row-edit); }
-.idx { color: var(--fainter); font-size: .75em; text-align: right; padding-top: .3em; font-variant-numeric: tabular-nums; }
-.meta { display: flex; flex-direction: column; align-items: flex-start; gap: .28em; padding-top: .18em; min-width: 0; }
-.spk { background: var(--spk-bg); border-radius: 4px; padding: .08em .45em; font-size: .76em; color: var(--spk-fg); max-width: 100%; overflow-wrap: anywhere; }
-.g { display: inline-block; min-width: 1.1em; text-align: center; border-radius: 999px; color: #fff; font-size: .8em; padding: .02em .3em; margin-left: .3em; font-weight: 600; }
+.tab.on i { color: inherit; opacity: .8; }
+
+/* Table / Rows */
+#rows { margin-top: .9em; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; box-shadow: var(--shadow-sm); }
+.thead { display: grid; grid-template-columns: 3.4em 11.5em 1fr 1fr; gap: 0 1.1em; padding: .55em .85em; background: var(--surface-hover); border-bottom: 1px solid var(--border); font-size: .72em; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.thead.gloss { grid-template-columns: 13.5em minmax(10em, 1fr) 4.2em minmax(14em, 1.2fr); }
+.thead.cast { grid-template-columns: minmax(10em, 14em) 4.2em 5.5em minmax(14em, 1fr); }
+.row { display: grid; grid-template-columns: 3.4em 11.5em 1fr 1fr; gap: 0 1.1em; padding: .6em .85em; border-bottom: 1px solid var(--border-row); align-items: start; transition: background .08s; }
+#rows .row:last-child, #rows .trow:last-child { border-bottom: 0; }
+#rows .row:nth-child(even), #rows .trow:nth-child(even) { background: var(--row-alt); }
+#rows .row[data-empty="1"]:not(.editing) .th::after { content: "— click to translate —"; color: var(--fainter); font-style: italic; font-size: .88em; }
+#rows .row.editing { background: var(--row-edit); box-shadow: inset 3px 0 0 var(--warn); }
+#rows .row.sel { background: var(--tab-on-bg); box-shadow: inset 3px 0 0 var(--link); }
+body.clean .row .b-ai { display: none; }
+.idx { color: var(--faint); font-size: .78em; text-align: right; padding-top: .25em; font-variant-numeric: tabular-nums; font-family: var(--mono); }
+.meta { display: flex; flex-direction: column; align-items: flex-start; gap: .3em; padding-top: .1em; min-width: 0; }
+.spk { background: var(--spk-bg); border: 1px solid var(--border); border-radius: 6px; padding: .12em .5em; font-size: .8em; font-weight: 700; color: var(--spk-fg); max-width: 100%; overflow-wrap: anywhere; }
+.g { display: inline-block; min-width: 1.25em; text-align: center; border-radius: 999px; color: #fff; font-size: .78em; padding: .02em .35em; margin-left: .35em; font-weight: 700; }
 .g-m { background: var(--g-m); }
 .g-f { background: var(--g-f); }
-.ty { font-size: .64em; text-transform: uppercase; letter-spacing: .07em; color: var(--ty-fg); border: 1px solid var(--ty-border); border-radius: 3px; padding: .06em .4em; }
-.en, .th { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.ty { font-size: .64em; text-transform: uppercase; letter-spacing: .06em; color: var(--ty-fg); border: 1px solid var(--ty-border); border-radius: 4px; padding: .06em .42em; font-weight: 700; }
+.b-proof { font: inherit; font-size: .68em; font-weight: 700; letter-spacing: .04em; border-radius: 999px; padding: .1em .6em; cursor: pointer; border: 1px solid var(--warn); color: var(--warn); background: var(--warn-soft); }
+.b-proof.ok { border-color: var(--ok); color: var(--ok); background: var(--ok-soft); }
+.b-proof:hover { filter: brightness(0.93); }
+.en, .th { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; padding: .18em .4em; border-radius: 6px; }
 .row:not(.editing) .en, .row:not(.editing) .th { cursor: pointer; }
 .row:not(.editing) .en:hover, .row:not(.editing) .th:hover { background: var(--row-hover); }
-.ecell { min-width: 0; display: flex; flex-direction: column; gap: .25em; }
-textarea { width: 100%; font: inherit; line-height: 1.45; padding: .3em .45em; border: 1px solid var(--ta-border); border-radius: 4px; background: var(--ta-bg); color: inherit; resize: vertical; min-height: 4.5em; }
-label.f { display: flex; flex-direction: column; gap: .1em; width: 100%; min-width: 0; }
-label.f span { font-size: .62em; text-transform: uppercase; letter-spacing: .07em; color: var(--faint); }
-label.f input { font: inherit; padding: .15em .4em; border: 1px solid var(--ta-border); border-radius: 4px; width: 100%; color: inherit; background: var(--ta-bg); min-width: 0; }
+.row:not(.editing) .b-ai { opacity: .4; transition: opacity .12s; }
+.row:hover .b-ai { opacity: 1; }
+.ecell { min-width: 0; display: flex; flex-direction: column; gap: .3em; }
+textarea { width: 100%; font: inherit; line-height: 1.5; padding: .45em .6em; border: 1px solid var(--ta-border); border-radius: 8px; background: var(--ta-bg); color: inherit; resize: vertical; min-height: 5em; }
+textarea:focus { outline: none; border-color: var(--link); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14); }
+label.f { display: flex; flex-direction: column; gap: .12em; width: 100%; min-width: 0; }
+label.f span { font-size: .64em; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); }
+label.f input { font: inherit; font-size: .88em; padding: .2em .45em; border: 1px solid var(--ta-border); border-radius: 6px; width: 100%; color: inherit; background: var(--ta-bg); min-width: 0; }
 .bad { border-color: var(--err) !important; outline: 1px solid var(--err); }
-.enwarn { display: none; color: var(--warn); font-size: .74em; }
+.enwarn { display: none; color: var(--warn); font-size: .75em; font-weight: 600; }
 .enwarn.show { display: block; }
-.rowbtns { display: flex; gap: .4em; margin-top: .15em; }
-.rowbtns button { font: inherit; font-size: .74em; padding: .12em .7em; border-radius: 4px; border: 1px solid var(--ta-border); background: var(--surface); cursor: pointer; color: inherit; }
+.rowbtns { display: flex; gap: .35em; margin-top: .15em; align-items: center; flex-wrap: wrap; }
+.rowbtns button { font: inherit; font-size: .76em; font-weight: 600; padding: .18em .65em; border-radius: 6px; border: 1px solid var(--btn-border); background: var(--surface); cursor: pointer; color: var(--btn-fg); }
 .rowbtns .b-save { border-color: var(--save-border); background: var(--save-bg); color: var(--save-fg); }
 .rowbtns button:hover { background: var(--surface-hover); }
-.trow { display: grid; grid-template-columns: 13em minmax(10em, 1fr) 3.5em minmax(12em, 1.1fr); gap: .2em 1.1em; padding: .35em .2em; border-bottom: 1px solid var(--border-row); align-items: center; }
-#rows .trow:nth-child(even) { background: var(--row-alt); }
-#rows .trow.dirty { background: var(--row-edit); }
+.hint { font-size: .72em; color: var(--faint); }
+
+/* Glossary & Cast rows */
+.trow { display: grid; grid-template-columns: 13.5em minmax(10em, 1fr) 4.2em minmax(14em, 1.2fr); gap: .3em 1.1em; padding: .65em .85em; border-bottom: 1px solid var(--border-row); align-items: start; }
+#rows .trow.dirty { background: var(--row-edit); box-shadow: inset 3px 0 0 var(--warn); }
 #rows .trow.del { opacity: .45; }
-#rows .trow.del .term { text-decoration: line-through; }
-.trow .term { font-weight: 700; overflow-wrap: anywhere; }
-.trow .termth { font: inherit; padding: .15em .4em; border: 1px solid var(--ta-border); border-radius: 4px; width: 100%; color: inherit; background: var(--ta-bg); }
-.trow select { font: inherit; padding: .15em .3em; border: 1px solid var(--ta-border); border-radius: 4px; background: var(--ta-bg); color: inherit; }
-.cbadge { font-size: .7em; color: var(--muted); border: 1px solid var(--ty-border); border-radius: 999px; padding: .05em .5em; font-variant-numeric: tabular-nums; justify-self: start; }
-main.cast .trow { grid-template-columns: minmax(10em, 15em) 3.5em 5em minmax(12em, 1fr); }
-.pill { display: inline-flex; align-items: center; gap: .35em; font-size: .78em; color: var(--muted); }
-.pill .dot { width: .6em; height: .6em; border-radius: 999px; background: var(--fainter); }
-.pill .dot.on { background: var(--ok); }
-#lmmodel { font: inherit; font-size: .8em; max-width: 13em; padding: .12em .3em; border: 1px solid var(--input-border); border-radius: 6px; background: var(--input-bg); color: var(--fg); }
-#aistatus { font-size: .78em; color: var(--ok); max-width: 24em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#aistatus.err { color: var(--err); }
+#rows .trow.del .termkey { text-decoration: line-through; }
+.trow .term { font-weight: 700; overflow-wrap: anywhere; padding-top: .25em; }
+.trow .termth { font: inherit; padding: .28em .55em; border: 1px solid var(--ta-border); border-radius: 6px; width: 100%; color: inherit; background: var(--ta-bg); }
+.trow .termth:focus { outline: none; border-color: var(--link); }
+.trow .termkey { font: inherit; font-weight: 700; padding: .28em .55em; border: 1px solid var(--ta-border); border-radius: 6px; width: 100%; color: inherit; background: var(--ta-bg); }
+.trow.cand .termkey { color: var(--muted); font-style: italic; }
+.trow .termkey:focus { outline: none; border-color: var(--link); }
+.trow.addrow { background: var(--surface); }
+.trow.addrow .newterm, .trow.addrow .newth { font: inherit; padding: .28em .55em; border: 1px dashed var(--btn-border); border-radius: 6px; width: 100%; color: inherit; background: var(--ta-bg); }
+.trow.addrow .newterm:focus, .trow.addrow .newth:focus { outline: none; border-color: var(--link); border-style: solid; }
+.trow select { font: inherit; font-size: .9em; padding: .24em .45em; border: 1px solid var(--ta-border); border-radius: 6px; background: var(--ta-bg); color: inherit; }
+.cbadge { font-size: .75em; font-weight: 700; color: var(--muted); background: var(--spk-bg); border: 1px solid var(--border); border-radius: 999px; padding: .12em .55em; font-variant-numeric: tabular-nums; justify-self: start; margin-top: .22em; }
+main.cast .trow { grid-template-columns: minmax(10em, 14em) 4.2em 5.5em minmax(14em, 1fr); }
 .sumcell { display: flex; flex-direction: column; gap: .25em; min-width: 0; }
-.sumedit { font: inherit; font-size: .8em; line-height: 1.45; color: var(--muted); width: 100%; min-height: 2.4em; padding: .1em .25em; border: 1px solid transparent; border-radius: 4px; background: transparent; resize: vertical; field-sizing: content; }
-.sumedit:hover, .sumedit:focus { border-color: var(--ta-border); background: var(--ta-bg); }
-.sugg { font-size: .74em; color: var(--warn); white-space: nowrap; }
+.sumedit { font: inherit; font-size: .84em; line-height: 1.45; color: var(--muted); width: 100%; min-height: 2.6em; padding: .25em .45em; border: 1px solid transparent; border-radius: 6px; background: transparent; resize: vertical; field-sizing: content; }
+.sumedit:hover, .sumedit:focus { border-color: var(--ta-border); background: var(--ta-bg); color: var(--fg); }
+.sugg { font-size: .76em; font-weight: 700; color: var(--warn); white-space: nowrap; background: var(--warn-soft); border: 1px solid var(--warn); border-radius: 6px; padding: .1em .45em; display: inline-flex; align-items: center; gap: .3em; }
+.sugg button { padding: .05em .45em; font-size: .92em; border-color: var(--warn); color: var(--warn); background: transparent; }
+
+/* Floating Clean Bar */
+#selbar { position: fixed; bottom: 1.25em; left: 50%; transform: translateX(-50%); z-index: 40; display: inline-flex; gap: .45em; align-items: center; padding: .55em .85em; background: var(--surface); border: 1px solid var(--link); border-radius: 12px; box-shadow: var(--shadow-md); }
+#selbar .slabel { font-size: .82em; font-weight: 700; color: var(--link); padding-right: .3em; }
+
+@media (max-width: 820px) {
+  .thead { display: none; }
+  .row { grid-template-columns: 1fr; gap: .4em; }
+  .trow, main.cast .trow { grid-template-columns: 1fr; gap: .4em; }
+  .idx { text-align: left; }
+}
 `;
-// runs before the body renders, so a dark reader never flashes light
 const HEAD_JS = `<script>(function(){try{var t=localStorage.getItem("proof.theme");if(t==="dark")document.documentElement.dataset.theme="dark";var v=parseInt(localStorage.getItem("proof.fs"),10);if(v>=12&&v<=20)document.documentElement.style.setProperty("--fs",v+"px");}catch(e){}})();</script>`;
 const CONTROLS_JS = `const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const genderWord = (g) => (g === "m" ? "Male" : g === "f" ? "Female" : "");
 (function(){
 var root=document.documentElement;
 var themebtn=document.getElementById("themebtn");
 function theme(){return root.dataset.theme==="dark"?"dark":"light";}
-function paintTheme(){themebtn.textContent="theme: "+theme();}
+function paintTheme(){themebtn.textContent=theme()==="dark"?"☀ Light":"☾ Dark";}
 themebtn.addEventListener("click",function(){
   root.dataset.theme=theme()==="dark"?"light":"dark";
   try{localStorage.setItem("proof.theme",root.dataset.theme);}catch(e){}
@@ -559,8 +694,7 @@ document.getElementById("fsminus").addEventListener("click",function(){setFs(fs-
 document.getElementById("fsplus").addEventListener("click",function(){setFs(fs+1);});
 paintFs();
 })();`;
-const CONTROLS_HTML = '<span class="grow"></span><span class="fs"><button class="c" id="fsminus" title="decrease font size">A&minus;</button><span class="fsv" id="fsval"></span><button class="c" id="fsplus" title="increase font size">A+</button></span><button class="c" id="themebtn" title="toggle dark theme"></button>';
-// shared LM Studio control block for the AI pages
+const CONTROLS_HTML = '<span class="fs"><button class="btn" id="fsminus" title="decrease font size">A&minus;</button><span class="fsv" id="fsval"></span><button class="btn" id="fsplus" title="increase font size">A+</button></span><button class="btn" id="themebtn" title="toggle dark theme"></button>';
 const LM_HTML = '<span class="pill" id="pill" title="checking LM Studio"><span class="dot" id="pilldot"></span>LM Studio</span><select id="lmmodel" title="model for AI assists"></select>';
 const LM_JS = `
 var pillDot = document.getElementById("pilldot");
@@ -569,6 +703,7 @@ var lmSel = document.getElementById("lmmodel");
 var aistatus = document.getElementById("aistatus");
 var aiTimer = null;
 function aiNote(msg, cls) {
+  if (!aistatus) return;
   clearTimeout(aiTimer);
   aistatus.className = cls || "ok";
   aistatus.textContent = msg;
@@ -584,6 +719,7 @@ function aiPost(path, body) {
   });
 }
 async function lmStatus() {
+  if (!lmSel) return;
   try {
     const j = await (await fetch("/lm/status")).json();
     pillDot.classList.toggle("on", !!j.ok);
@@ -597,10 +733,12 @@ async function lmStatus() {
     lmSel.innerHTML = '<option value="">offline</option>';
   }
 }
-lmSel.addEventListener("change", function() {
-  aiPost("/lm/config", { model: lmSel.value }).then(function() { aiNote("model: " + lmSel.value); }, function(e) { aiErr("model: " + e.message); lmStatus(); });
-});
-lmStatus();
+if (lmSel) {
+  lmSel.addEventListener("change", function() {
+    aiPost("/lm/config", { model: lmSel.value }).then(function() { aiNote("model: " + lmSel.value); }, function(e) { aiErr("model: " + e.message); lmStatus(); });
+  });
+  lmStatus();
+}
 `;
 const page = (title, bodyHtml, mainJs) => `<!doctype html>
 <html lang="en">
@@ -619,38 +757,87 @@ ${mainJs ? `<script>${mainJs}</script>` : ""}
 </html>
 `;
 
-const indexPage = ({ manifest, chapters, total }) => {
-  const cards = chapters.map((c) => `<a class="card" href="/ch/${encodeURIComponent(c.stem)}"><span class="stem">${escHtml(c.stem)}</span><span class="t-en">${escHtml(c.title_en || c.stem)}</span>${c.title_th ? `<span class="t-th">${escHtml(c.title_th)}</span>` : ""}<span class="cv">${c.game_version ? "v" + escHtml(c.game_version) : ""}</span><i>${c.count} lines</i></a>`).join("");
-  const body = `<header><h1>${escHtml(manifest.name || manifest.id || "pack")}</h1><p class="sub">pack ${escHtml(manifest.id || "?")} · version ${escHtml(manifest.version || "?")} · ${total} lines · ${escHtml(manifest.source_lang || "en")} → ${escHtml(manifest.target_lang || "th")} · ${chapters.length} chapter${chapters.length === 1 ? "" : "s"}</p></header>
-<nav><a class="c" href="/glossary">glossary</a><a class="c" href="/cast">cast</a>${CONTROLS_HTML}</nav>
-<main><div class="cards">${cards}</div></main>`;
+const indexPage = ({ manifest, chapters, total, translatedTotal }) => {
+  const pct = total ? Math.round((translatedTotal / total) * 100) : 0;
+  const cards = chapters.map((c) => {
+    const cpct = c.count ? Math.round((c.translated / c.count) * 100) : 0;
+    return `<a class="card" href="/ch/${encodeURIComponent(c.stem)}">
+      <div class="card-top"><span class="stem">${escHtml(c.stem)}</span>${c.game_version ? `<span class="cv">v${escHtml(c.game_version)}</span>` : ""}</div>
+      <span class="t-en">${escHtml(c.title_en || c.stem)}</span>
+      ${c.title_th ? `<span class="t-th">${escHtml(c.title_th)}</span>` : ""}
+      <div class="pbar"><i style="width:${cpct}%"></i></div>
+      <div class="card-foot"><span><b>${c.translated}</b> / ${c.count} lines</span><span>${cpct}%</span></div>
+    </a>`;
+  }).join("");
+  const body = `<div id="top"><div class="topbar">
+    <a class="btn on" href="/">Index</a>
+    <a class="btn" href="/glossary">Glossary</a>
+    <a class="btn" href="/cast">Cast</a>
+    <span class="grow"></span>
+    ${CONTROLS_HTML}
+  </div></div>
+  <header>
+    <h1>${escHtml(manifest.name || manifest.id || "pack")}</h1>
+    <p class="sub">pack ${escHtml(manifest.id || "?")} · version ${escHtml(manifest.version || "?")} · ${escHtml(manifest.source_lang || "en")} → ${escHtml(manifest.target_lang || "th")}</p>
+    <div class="stats-bar">
+      <div class="stat-card"><div class="lbl">Chapters</div><div class="val">${chapters.length}</div></div>
+      <div class="stat-card"><div class="lbl">Total Lines</div><div class="val">${total.toLocaleString()}</div></div>
+      <div class="stat-card"><div class="lbl">Translated</div><div class="val">${translatedTotal.toLocaleString()}</div></div>
+      <div class="stat-card"><div class="lbl">Progress</div><div class="val">${pct}%</div><div class="pbar"><i style="width:${pct}%"></i></div></div>
+    </div>
+  </header>
+  <main><div class="cards">${cards}</div></main>`;
   return page(manifest.name || manifest.id || "pack", body, null);
 };
 
 const CHAPTER_JS = `
 const DATA = JSON.parse(document.getElementById("data").textContent);
 const CH = DATA.chapters[0];
+const STATE = DATA.proof || {}; // en -> "ai" (Thai came from the AI, waits for a check) | "ok" (proofed)
 const haystack = (l) => ((l.en || "") + "\\n" + (l.th || "") + "\\n" + (l.speaker || "")).toLowerCase();
+const needsProof = (l) => !!((l.th || "").trim() && STATE[l.en] === "ai");
+const markHtml = (l) => {
+  if (!(l.th || "").trim()) return "";
+  const st = STATE[l.en];
+  if (st === "ai") return '<button class="b-proof" title="Thai came from the AI — check it, adjust it, then save the row (or click here) to mark it Proofed">AI</button>';
+  if (st === "ok") return '<button class="b-proof ok" title="Proofed — click to put it back in the check queue">Proofed</button>';
+  return "";
+};
 const metaHtml = (l) => {
   let meta = "";
   if (l.speaker) {
     const g = DATA.cast[l.speaker];
-    meta += '<span class="spk">' + esc(l.speaker) + (g === "m" || g === "f" ? '<b class="g g-' + g + '">' + g + '</b>' : "") + '</span>';
+    meta += '<span class="spk">' + esc(l.speaker) + (g === "m" || g === "f" ? '<b class="g g-' + g + '">' + genderWord(g) + '</b>' : "") + '</span>';
   }
   if (l.type && l.type !== "dialog") meta += '<span class="ty">' + esc(l.type) + '</span>';
+  meta += markHtml(l);
   meta += '<span class="rowbtns"><button class="b-ai" title="translate this line with the local model">AI</button></span>';
   return meta;
 };
-const rowHtml = (li, l) => '<div class="row" data-ch="0" data-li="' + li + '" data-s="' + esc(haystack(l)) + '"><span class="idx">' + (li + 1) + '</span><span class="meta">' + metaHtml(l) + '</span><p class="en" title="click to edit">' + esc(l.en) + '</p><p class="th" title="click to edit">' + esc(l.th || "") + '</p></div>';
+const rowHtml = (li, l) => '<div class="row' + (sel.has(li) ? " sel" : "") + '" data-ch="0" data-li="' + li + '" data-empty="' + ((l.th || "").trim() ? 0 : 1) + '" data-ai="' + (needsProof(l) ? 1 : 0) + '" data-s="' + esc(haystack(l)) + '"><span class="idx">' + (li + 1) + '</span><span class="meta">' + metaHtml(l) + '</span><p class="en" title="click to edit">' + esc(l.en) + '</p><p class="th" title="click to edit">' + esc(l.th || "") + '</p></div>';
 const q = document.getElementById("q");
 const count = document.getElementById("count");
 const savebtn = document.getElementById("savebtn");
 const status = document.getElementById("status");
 const tabs = document.getElementById("tabs");
 const rows = document.getElementById("rows");
+const stat = document.getElementById("stat");
+const prog = document.getElementById("prog");
+const progfill = document.getElementById("progfill");
+const progtext = document.getElementById("progtext");
+const cleanbtn = document.getElementById("cleanbtn");
+const selbar = document.getElementById("selbar");
+const selclear = document.getElementById("selclear");
+const selmark = document.getElementById("selmark");
+const onlyempty = document.getElementById("onlyempty");
+const onlyai = document.getElementById("onlyai");
+const aiall = document.getElementById("aiall");
+const aibatchBtn = document.getElementById("aibatch");
+const aichapBtn = document.getElementById("aichap");
 let activeKey = null;
-let aiRunning = false;
-let aiStop = false;
+let job = null;
+const sel = new Set();
+let cleanOn = false;
 function groups() {
   const g = new Map();
   for (let i = 0; i < CH.lines.length; i++) {
@@ -664,11 +851,13 @@ function groups() {
 function renderTabs() {
   const gs = groups();
   if (activeKey === null || !gs.some((x) => x.key === activeKey)) activeKey = gs.length ? gs[0].key : null;
-  tabs.innerHTML = gs.map((g) => '<button class="tab' + (g.key === activeKey ? " on" : "") + '" data-k="' + esc(g.key) + '">' + (g.key === "" ? "Opening" : "Part " + esc(g.key)) + " <i>" + g.idxs.length + "</i></button>").join("") + '<button class="tab" id="aibatch" hidden></button>';
+  tabs.innerHTML = gs.map((g) => '<button class="tab' + (g.key === activeKey ? " on" : "") + '" data-k="' + esc(g.key) + '">' + (g.key === "" ? "Opening" : "Part " + esc(g.key)) + " <i>" + g.idxs.length + "</i></button>").join("");
+  paintBatch();
 }
 function renderRows() {
   const g = groups().find((x) => x.key === activeKey);
-  rows.innerHTML = g ? g.idxs.map((li) => rowHtml(li, CH.lines[li])).join("") : "";
+  const head = '<div class="thead"><span>#</span><span>Speaker / Meta</span><span>English (Source)</span><span>Thai (Target)</span></div>';
+  rows.innerHTML = head + (g ? g.idxs.map((li) => rowHtml(li, CH.lines[li])).join("") : "");
   paintBatch();
 }
 function runSearch() {
@@ -676,26 +865,42 @@ function runSearch() {
   let hits = 0, total = 0;
   for (const r of rows.querySelectorAll(".row")) {
     total++;
-    const m = !s || r.dataset.s.indexOf(s) >= 0;
+    const m = (!s || r.dataset.s.indexOf(s) >= 0) && (!onlyempty.checked || r.dataset.empty === "1") && (!onlyai.checked || r.dataset.ai === "1");
     r.hidden = !m;
     if (m) hits++;
   }
-  count.textContent = s ? hits + " / " + total + " lines" : total + " lines";
+  count.textContent = (s || onlyempty.checked || onlyai.checked) ? hits + " / " + total + " lines" : total + " lines";
+}
+function paintStats() {
+  let n = 0, ai = 0, okd = 0;
+  for (const l of CH.lines) {
+    if ((l.th || "").trim()) n++;
+    const st = STATE[l.en];
+    if (st === "ai") ai++;
+    else if (st === "ok") okd++;
+  }
+  const pct = CH.lines.length ? Math.round((n / CH.lines.length) * 100) : 0;
+  stat.textContent = n + "/" + CH.lines.length + " translated (" + pct + "%)"
+    + (ai ? " · " + ai + " to proof" : "") + (okd ? " · " + okd + " Proofed" : "");
 }
 tabs.addEventListener("click", (e) => {
   const b = e.target.closest(".tab");
-  if (!b) return;
-  if (b.id === "aibatch") { runBatch(); return; }
-  if (b.dataset.k === activeKey) return;
+  if (!b || b.dataset.k === activeKey) return;
   activeKey = b.dataset.k;
   renderTabs();
   renderRows();
   runSearch();
 });
+aibatchBtn.addEventListener("click", () => { if (job) job.stop = true; else runJob("part"); });
+aichapBtn.addEventListener("click", () => { if (job) job.stop = true; else runJob("chapter"); });
 q.addEventListener("input", runSearch);
+onlyempty.addEventListener("change", runSearch);
+onlyai.addEventListener("change", runSearch);
+aiall.addEventListener("change", paintBatch);
 renderTabs();
 renderRows();
 runSearch();
+paintStats();
 
 // ---- editing ----
 const dirty = new Map();
@@ -708,25 +913,61 @@ function updateDirtyUi() {
   savebtn.hidden = !dirty.size;
   let n = 0;
   for (const v of dirty.values()) n += v;
-  status.textContent = n ? "unsaved " + n + " change" + (n === 1 ? "" : "s") + " in " + dirty.size + " chapter" + (dirty.size === 1 ? "" : "s") : "";
+  status.textContent = n ? "unsaved " + n + " change" + (n === 1 ? "" : "s") : "";
   status.classList.toggle("unsaved", n > 0);
 }
 function toast(msg, cls) {
   clearTimeout(toastTimer);
   status.className = cls || "ok";
   status.textContent = msg;
-  toastTimer = setTimeout(updateDirtyUi, 2500);
+  toastTimer = setTimeout(updateDirtyUi, 2800);
 }
 function markDirty(stem) {
   dirty.set(stem, (dirty.get(stem) || 0) + 1);
   updateDirtyUi();
+}
+// proof states are not part of the JSONL: every change goes to the sidecar at
+// once (like a cast gender change), chained so rapid clicks cannot write an
+// older map over a newer one
+let proofChain = Promise.resolve();
+function saveProof() {
+  proofChain = proofChain.then(function() {
+    return aiPost("/save/proof/" + encodeURIComponent(CH.stem), STATE);
+  }).catch(function(e) { aiErr("proof: " + e.message); });
+  return proofChain;
+}
+function proofAfterEdit(l, oldEn, oldTh) {
+  let changed = false;
+  if (oldEn !== l.en && STATE[oldEn] !== undefined) { STATE[l.en] = STATE[oldEn]; delete STATE[oldEn]; changed = true; }
+  if (!(l.th || "").trim()) {
+    if (STATE[l.en] !== undefined) { delete STATE[l.en]; changed = true; }
+  } else if (oldTh !== l.th && STATE[l.en] !== "ok") {
+    STATE[l.en] = "ok"; // a saved human edit of the Thai is a proofed line
+    changed = true;
+  }
+  return changed;
+}
+async function toggleProof(row) {
+  const li = +row.dataset.li;
+  const l = CH.lines[li];
+  const en = l.en;
+  STATE[en] = STATE[en] === "ok" ? "ai" : "ok";
+  renderRow(row);
+  for (const r of rows.querySelectorAll(".row")) if (+r.dataset.li !== li && CH.lines[+r.dataset.li].en === en) renderRow(r);
+  paintStats();
+  if (onlyai.checked || q.value) runSearch();
+  saveProof();
+  aiNote(STATE[en] === "ok" ? "marked as Proofed" : "back in the check queue");
 }
 function renderRow(row) {
   const li = +row.dataset.li;
   const l = CH.lines[li];
   row.classList.remove("editing");
   row.dataset.s = haystack(l);
-  row.innerHTML = '<span class="idx">' + (li + 1) + '</span><span class="meta">' + metaHtml(l) + '</span><p class="en" title="click to edit">' + esc(l.en) + '</p><p class="th" title="click to edit">' + esc(l.th) + '</p>';
+  row.dataset.empty = (l.th || "").trim() ? "0" : "1";
+  row.dataset.ai = needsProof(l) ? "1" : "0";
+  row.classList.toggle("sel", sel.has(li));
+  row.innerHTML = '<span class="idx">' + (li + 1) + '</span><span class="meta">' + metaHtml(l) + '</span><p class="en" title="click to edit">' + esc(l.en) + '</p><p class="th" title="click to edit">' + esc(l.th || "") + '</p>';
 }
 function enterEdit(row) {
   const l = CH.lines[+row.dataset.li];
@@ -736,9 +977,9 @@ function enterEdit(row) {
     '<label class="f"><span>speaker</span><input class="f-spk" value="' + esc(l.speaker || "") + '"></label>' +
     '<label class="f"><span>type</span><input class="f-ty" value="' + esc(l.type || "") + '"></label>' +
     '<label class="f"><span>part</span><input class="f-part" inputmode="numeric" value="' + (l.part === undefined ? "" : esc(l.part)) + '"></label>' +
-    '<span class="rowbtns"><button class="b-save">save</button><button class="b-cancel">cancel</button></span></span>' +
+    '<span class="rowbtns"><button class="b-save">Save</button><button class="b-cancel">Cancel</button></span></span>' +
     '<span class="ecell"><textarea class="f-en">' + esc(l.en || "") + '</textarea><span class="enwarn">en is the lookup key: the app matches the captured screen text against it</span></span>' +
-    '<span class="ecell"><textarea class="f-th">' + esc(l.th || "") + '</textarea></span>';
+    '<span class="ecell"><textarea class="f-th" placeholder="Enter Thai translation...">' + esc(l.th || "") + '</textarea><span class="hint">Ctrl+Enter to save · Esc to cancel</span></span>';
   const taEn = row.querySelector(".f-en");
   const warn = row.querySelector(".enwarn");
   taEn.addEventListener("input", () => warn.classList.toggle("show", taEn.value !== origEn));
@@ -766,13 +1007,17 @@ function saveEdit(row) {
   }
   if (bad) { bad.classList.add("bad"); bad.focus(); return; }
   const oldPart = l.part;
+  const oldEn = l.en;
+  const oldTh = l.th;
   l.en = enV;
   l.th = thV;
   if (spV === "") delete l.speaker; else l.speaker = spV;
   if (tyV === "") delete l.type; else l.type = tyV;
   if (part === undefined) delete l.part; else l.part = part;
+  if (proofAfterEdit(l, oldEn, oldTh)) saveProof();
   markDirty(CH.stem);
   renderRow(row);
+  paintStats();
   if (oldPart !== l.part) {
     const key = l.part === undefined ? "" : String(l.part);
     if (key !== activeKey) row.remove();
@@ -780,7 +1025,7 @@ function saveEdit(row) {
     renderTabs();
     if (activeKey !== before) renderRows();
   }
-  if (q.value) runSearch();
+  if (q.value || onlyempty.checked) runSearch();
 }
 document.addEventListener("click", (e) => {
   const row = e.target.closest(".row");
@@ -790,15 +1035,86 @@ document.addEventListener("click", (e) => {
     else if (e.target.closest(".b-cancel")) cancelEdit(row);
     return;
   }
+  if (e.target.closest(".b-proof")) { toggleProof(row); return; }
+  if (cleanOn) {
+    const li = +row.dataset.li;
+    if (sel.has(li)) { sel.delete(li); row.classList.remove("sel"); }
+    else { sel.add(li); row.classList.add("sel"); }
+    paintSel();
+    return;
+  }
   if (e.target.closest(".b-ai")) { aiTranslate(row); return; }
   if (e.target.closest(".en") || e.target.closest(".th")) enterEdit(row);
 });
 document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveAll(); return; }
   const row = e.target.closest ? e.target.closest(".row.editing") : null;
-  if (!row) return;
+  if (!row) { if (e.key === "Escape" && cleanOn) setClean(false); return; }
   if (e.key === "Escape") cancelEdit(row);
   else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveEdit(row); }
+});
+
+// ---- clean mode ----
+function paintSel() {
+  selclear.textContent = "Clear TH (" + sel.size + ")";
+  selmark.textContent = "Mark AI (" + sel.size + ")";
+}
+function setClean(on) {
+  cleanOn = on;
+  document.body.classList.toggle("clean", on);
+  cleanbtn.classList.toggle("on", on);
+  selbar.hidden = !on;
+  if (!on) {
+    sel.clear();
+    for (const r of rows.querySelectorAll(".row.sel")) r.classList.remove("sel");
+  }
+  paintSel();
+}
+cleanbtn.addEventListener("click", () => setClean(!cleanOn));
+document.getElementById("selexit").addEventListener("click", () => setClean(false));
+document.getElementById("selsel").addEventListener("click", () => {
+  for (const r of rows.querySelectorAll(".row")) {
+    if (r.hidden) continue;
+    sel.add(+r.dataset.li);
+    r.classList.add("sel");
+  }
+  paintSel();
+});
+selclear.addEventListener("click", () => {
+  let proofChanged = false;
+  for (const li of sel) {
+    delete CH.lines[li].th;
+    if (STATE[CH.lines[li].en] !== undefined) { delete STATE[CH.lines[li].en]; proofChanged = true; }
+    markDirty(CH.stem);
+    const cur = rows.querySelector('.row[data-li="' + li + '"]');
+    if (cur) renderRow(cur);
+  }
+  if (proofChanged) saveProof();
+  paintStats();
+  paintBatch();
+  runSearch();
+});
+selmark.addEventListener("click", () => {
+  let n = 0;
+  for (const li of sel) {
+    const l = CH.lines[li];
+    if (!(l.th || "").trim() || !/[A-Za-z0-9]/.test(l.en || "") || STATE[l.en] === "ai") continue;
+    STATE[l.en] = "ai";
+    n++;
+    const cur = rows.querySelector('.row[data-li="' + li + '"]');
+    if (cur) renderRow(cur);
+  }
+  if (n) {
+    saveProof();
+    paintStats();
+    if (onlyai.checked) runSearch();
+    toast("marked " + n + " line" + (n === 1 ? "" : "s") + " for the AI check queue");
+  }
+});
+document.getElementById("selnone").addEventListener("click", () => {
+  sel.clear();
+  for (const r of rows.querySelectorAll(".row.sel")) r.classList.remove("sel");
+  paintSel();
 });
 async function saveAll() {
   if (saving || !dirty.size) return;
@@ -824,11 +1140,23 @@ async function saveAll() {
   if (lastErr) toast("save failed: " + lastErr, "err");
   else toast("saved " + okN + " chapter" + (okN === 1 ? "" : "s"));
 }
+
 // ---- AI translate ----
 async function aiTranslateInner(li) {
-  const j = await aiPost("/lm/translate", { stem: CH.stem, li: li, en: CH.lines[li].en });
-  CH.lines[li].th = j.th;
+  const l = CH.lines[li];
+  const prev = l.th;
+  const j = await aiPost("/lm/translate", { stem: CH.stem, li: li, en: l.en });
+  l.th = j.th;
+  // the server had to force a glossary spelling the model left in English (single fills only — a batch would spam)
+  if (!job && Array.isArray(j.applied) && j.applied.length) aiNote("glossary applied: " + j.applied.join(", "));
+  // an AI-filled row joins the proof check queue; a symbol-only pass-through
+  // or an identical re-translate leaves the row's proof state alone
+  if ((l.th || "").trim() && l.th !== prev && /[A-Za-z0-9]/.test(l.en || "") && STATE[l.en] !== "ai") {
+    STATE[l.en] = "ai";
+    saveProof();
+  }
   markDirty(CH.stem);
+  paintStats();
   const cur = rows.querySelector('.row[data-li="' + li + '"]');
   if (cur && !cur.classList.contains("editing")) renderRow(cur);
 }
@@ -847,43 +1175,67 @@ async function aiTranslate(row) {
   const cur = rows.querySelector('.row[data-li="' + li + '"] .b-ai');
   if (cur) { delete cur.dataset.busy; cur.textContent = "AI"; }
 }
-function paintBatch() {
-  const btn = document.getElementById("aibatch");
-  if (!btn) return;
-  if (aiRunning) { btn.hidden = false; btn.textContent = "stop AI"; return; }
-  const g = groups().find((x) => x.key === activeKey);
-  const n = g ? g.idxs.filter((li) => !(CH.lines[li].th || "").trim()).length : 0;
-  btn.hidden = !n;
-  btn.textContent = "translate empty TH (" + n + ")";
+function paintProg() {
+  if (!job) { prog.hidden = true; return; }
+  prog.hidden = false;
+  progfill.style.width = (job.targets.length ? Math.round((job.done / job.targets.length) * 100) : 0) + "%";
+  progtext.textContent = "AI " + job.done + "/" + job.targets.length + (job.failed ? " · " + job.failed + " failed" : "") + ' · click "Stop AI" to cancel';
 }
-async function runBatch() {
-  if (aiRunning) { aiStop = true; return; }
-  const g = groups().find((x) => x.key === activeKey);
-  const targets = g ? g.idxs.filter((li) => !(CH.lines[li].th || "").trim()) : [];
+function paintBatch() {
+  if (job) {
+    aibatchBtn.hidden = false;
+    aichapBtn.hidden = false;
+    aibatchBtn.className = "btn danger";
+    aichapBtn.className = "btn danger";
+    aibatchBtn.textContent = "Stop AI (" + job.done + "/" + job.targets.length + ")";
+    aichapBtn.textContent = "Stop AI";
+  } else {
+    const g = groups().find((x) => x.key === activeKey);
+    const all = aiall.checked;
+    const pool = g ? g.idxs : [];
+    const n = all ? pool.length : pool.filter((li) => !(CH.lines[li].th || "").trim()).length;
+    const nCh = all ? CH.lines.length : CH.lines.filter((l) => !(l.th || "").trim()).length;
+    aibatchBtn.className = all ? "btn danger" : "btn ai";
+    aichapBtn.className = all ? "btn danger" : "btn";
+    aibatchBtn.hidden = !n;
+    aibatchBtn.textContent = all ? "AI Part (" + n + ")" : "AI Empty (" + n + ")";
+    aichapBtn.hidden = !nCh;
+    aichapBtn.textContent = all ? "AI Chapter (" + nCh + ")" : "AI Chapter Empty (" + nCh + ")";
+    aichapBtn.title = all ? "AI-translate every line of the chapter, existing Thai too" : "AI-translate the chapter's lines that have no Thai yet";
+  }
+  paintProg();
+}
+async function runJob(scope) {
+  if (job) { job.stop = true; return; }
+  const all = aiall.checked;
+  const pool = scope === "chapter" ? CH.lines.map((l, i) => i) : (groups().find((x) => x.key === activeKey) || { idxs: [] }).idxs;
+  const targets = all ? pool : pool.filter((li) => !(CH.lines[li].th || "").trim());
   if (!targets.length) return;
-  aiRunning = true;
-  aiStop = false;
+  if (all && !confirm("Re-translate all " + targets.length + " lines of " + (scope === "chapter" ? "the chapter" : "this part") + "? Existing Thai is replaced. Nothing is written until Ctrl+S.")) return;
+  job = { scope: scope, targets: targets, done: 0, failed: 0, firstErr: null, stop: false };
   paintBatch();
-  let done = 0, failed = 0, firstErr = null;
   for (const li of targets) {
-    if (aiStop) break;
-    status.className = "";
-    status.textContent = "AI " + done + "/" + targets.length + "…";
+    if (job.stop) break;
+    paintProg();
     const row = rows.querySelector('.row[data-li="' + li + '"]');
     try {
       if (row && row.classList.contains("editing")) throw new Error("row is being edited");
       await aiTranslateInner(li);
-      done++;
+      job.done++;
     } catch (e) {
-      failed++;
-      if (!firstErr) firstErr = e.message;
+      job.failed++;
+      if (!job.firstErr) job.firstErr = e.message;
     }
     paintBatch();
   }
-  aiRunning = false;
-  aiStop = false;
+  const stopped = job.stop;
+  const done = job.done;
+  const failed = job.failed;
+  const firstErr = job.firstErr;
+  const total = targets.length;
+  job = null;
   paintBatch();
-  toast("AI done " + done + (failed ? ", failed " + failed + " — first: " + firstErr.slice(0, 120) : ""), failed && !done ? "err" : "ok");
+  toast("AI " + (stopped ? "stopped " : "done ") + done + "/" + total + (failed ? ", failed " + failed + " — first: " + firstErr.slice(0, 120) : ""), failed && !done ? "err" : "ok");
 }
 savebtn.addEventListener("click", saveAll);
 window.addEventListener("beforeunload", (e) => {
@@ -904,26 +1256,56 @@ const chapterPage = ({ manifest, chapter }) => {
   const blob = {
     pack: { id: manifest.id, name: manifest.name, version: manifest.version, source_lang: manifest.source_lang, target_lang: manifest.target_lang },
     cast: manifest.cast || {},
+    proof: sidecar.proof[chapter.stem] || {},
     total: chapter.lines.length,
     chapters: [chapter],
     prev: neighbor(i - 1),
     next: neighbor(i + 1),
   };
-  // every "<" becomes \u003C, so "</script>" inside translated text cannot break out of the tag
   const blobJson = JSON.stringify(blob).replace(/</g, "\\u003C");
   const cv = [];
   if (chapter.game_version) cv.push("v" + escHtml(chapter.game_version));
   if (chapter.subtitle_en) cv.push(escHtml(chapter.subtitle_en));
   if (chapter.subtitle_th) cv.push(escHtml(chapter.subtitle_th));
-  cv.push(chapter.lines.length + " lines");
-  const navLinks = ['<a class="c" href="/">index</a>'];
-  if (blob.prev) navLinks.push(`<a class="c" href="/ch/${encodeURIComponent(blob.prev.stem)}" title="${escHtml(blob.prev.title)}">&larr; ${escHtml(blob.prev.stem)}</a>`);
-  if (blob.next) navLinks.push(`<a class="c" href="/ch/${encodeURIComponent(blob.next.stem)}" title="${escHtml(blob.next.title)}">${escHtml(blob.next.stem)} &rarr;</a>`);
-  navLinks.push('<a class="c" href="/glossary">glossary</a><a class="c" href="/cast">cast</a>');
-  const body = `<header><h1><span class="stem">${escHtml(chapter.stem)}</span>${escHtml(chapter.title_en || chapter.stem)}</h1>${chapter.title_th ? `<p class="ct">${escHtml(chapter.title_th)}</p>` : ""}<p class="cv">${cv.join(" · ")}</p></header>
-<nav>${navLinks.join("")}${LM_HTML}<input id="q" type="search" placeholder="Search EN / TH / speaker" autocomplete="off"><span id="count"></span><button id="savebtn" hidden>save</button><span id="status"></span><span id="aistatus"></span>${CONTROLS_HTML}</nav>
-<main><div id="tabs"></div><div id="rows"></div></main>
-<script type="application/json" id="data">${blobJson}</script>`;
+  const navLinks = ['<a class="btn" href="/">Index</a>'];
+  if (blob.prev) navLinks.push(`<a class="btn" href="/ch/${encodeURIComponent(blob.prev.stem)}" title="${escHtml(blob.prev.title)}">&larr; ${escHtml(blob.prev.stem)}</a>`);
+  if (blob.next) navLinks.push(`<a class="btn" href="/ch/${encodeURIComponent(blob.next.stem)}" title="${escHtml(blob.next.title)}">${escHtml(blob.next.stem)} &rarr;</a>`);
+  navLinks.push('<a class="btn" href="/glossary">Glossary</a><a class="btn" href="/cast">Cast</a>');
+  const body = `<div id="top">
+    <div class="topbar">${navLinks.join("")}<span class="grow"></span><span id="status"></span><button class="btn primary" id="savebtn" hidden>Save (Ctrl+S)</button>${LM_HTML}${CONTROLS_HTML}</div>
+    <div class="toolbar">
+      <input id="q" type="search" placeholder="Search EN / TH / speaker..." autocomplete="off">
+      <label id="onlyemptywrap" title="show only lines with no Thai yet"><input type="checkbox" id="onlyempty"> Empty TH</label>
+      <label id="onlyaiwrap" title="show only rows waiting for a proof check: Thai came from the AI, not proofed yet"><input type="checkbox" id="onlyai"> Needs proof</label>
+      <span id="count"></span>
+      <span class="sep"></span>
+      <button class="btn" id="cleanbtn" title="clean mode: click rows to select, then clear their Thai">Clean Mode</button>
+      <button class="btn ai" id="aibatch" hidden></button>
+      <button class="btn" id="aichap" title="AI-translate every line of the chapter, existing Thai too"></button>
+      <label id="aiallwrap" title="re-translate every row, replacing the existing Thai"><input type="checkbox" id="aiall"> All (Replaces Thai)</label>
+      <span class="grow"></span>
+      <span id="aistatus"></span>
+    </div>
+    <div id="prog" hidden><div id="progfill"></div><span id="progtext"></span></div>
+  </div>
+  <header>
+    <h1><span class="stem">${escHtml(chapter.stem)}</span>${escHtml(chapter.title_en || chapter.stem)}</h1>
+    ${chapter.title_th ? `<p class="ct">${escHtml(chapter.title_th)}</p>` : ""}
+    <p class="cv">${cv.length ? cv.join(" · ") + " · " : ""}<span id="stat"></span></p>
+  </header>
+  <main>
+    <div id="tabs"></div>
+    <div id="rows"></div>
+  </main>
+  <div id="selbar" hidden>
+    <span class="slabel">Clean Mode</span>
+    <button class="btn" id="selsel" title="select every visible row of this tab">Select Shown</button>
+    <button class="btn" id="selmark" title="flag every selected line as AI-translated, pending proof (for rows translated before marking existed)">Mark AI (0)</button>
+    <button class="btn danger" id="selclear" title="delete the Thai of every selected line">Clear TH (0)</button>
+    <button class="btn" id="selnone" title="deselect all">None</button>
+    <button class="btn" id="selexit" title="exit clean mode (Esc)">Done</button>
+  </div>
+  <script type="application/json" id="data">${blobJson}</script>`;
   return page(`${chapter.stem} — ${manifest.name || manifest.id || "pack"}`, body, CHAPTER_JS + LM_JS);
 };
 
@@ -938,28 +1320,81 @@ const packLabel = () => {
 
 const GLOSSARY_JS = `
 const DATA = JSON.parse(document.getElementById("data").textContent);
+const ignored = new Set(DATA.ignored || []);
 const rows = document.getElementById("rows");
 const q = document.getElementById("q");
 const count = document.getElementById("count");
 const savebtn = document.getElementById("savebtn");
 const status = document.getElementById("status");
-const rowHtml = (e) => '<div class="trow" data-t="' + esc(e.term) + '" data-s="' + esc((e.term + " " + e.th + " " + (e.sum || "")).toLowerCase()) + '">'
-  + '<span class="term">' + esc(e.term) + '</span>'
+const head = '<div class="thead gloss"><span>Term</span><span>Thai Spelling</span><span>Count</span><span>Lore Note & Actions</span></div>';
+const rowHtml = (e) => '<div class="trow' + (e.ex ? "" : " cand") + '" data-t="' + esc(e.term) + '" data-s="' + esc((e.term + " " + e.th + " " + (e.sum || "")).toLowerCase()) + '">'
+  + '<input class="termkey" value="' + esc(e.term) + '" title="the term the app matches in EN text — edit to rename">'
   + '<input class="termth" value="' + esc(e.th) + '" placeholder="Thai spelling">'
-  + '<span class="cbadge">' + e.count + '</span>'
-  + '<span class="sumcell"><textarea class="sumedit">' + esc(e.sum || "") + '</textarea><span class="rowbtns"><button class="b-ai" title="ask LM Studio what this term is">AI</button>' + (e.ex ? '<button class="b-del" title="drop this key on save">del</button>' : "") + '</span></span>'
+  + '<span class="cbadge" title="occurrences across all chapters">' + e.count + '</span>'
+  + '<span class="sumcell"><textarea class="sumedit" placeholder="Add lore note...">' + esc(e.sum || "") + '</textarea><span class="rowbtns"><button class="b-ai" title="ask LM Studio what this term is">AI</button><button class="b-del" title="' + (e.ex ? "remove this term from glossary.json on save" : "hide this suggestion permanently (kept in proof.json, never published)") + '">Del</button></span></span>'
   + '</div>';
-rows.innerHTML = DATA.entries.map(rowHtml).join("");
+rows.innerHTML = head + DATA.entries.map(rowHtml).join("");
 const rowByTerm = new Map();
+const entryByTerm = new Map(DATA.entries.map((e) => [e.term, e]));
 for (const row of rows.querySelectorAll(".trow")) rowByTerm.set(row.dataset.t, row);
+const chsel = document.getElementById("chsel");
+chsel.innerHTML = '<option value="">All chapters</option>' + (DATA.chapters || []).map((c) => '<option value="' + esc(c.stem) + '">' + esc(c.stem + (c.title_en ? " — " + c.title_en : "")) + "</option>").join("");
+const addrow = document.createElement("div");
+addrow.className = "trow addrow";
+addrow.innerHTML = '<input class="newterm" placeholder="New term (exact EN)">'
+  + '<input class="newth" placeholder="Thai spelling">'
+  + '<span class="cbadge">new</span>'
+  + '<span class="sumcell"><span class="rowbtns"><button class="b-add" title="add this term to the glossary">Add</button></span></span>';
+rows.insertBefore(addrow, rows.children[1]);
+function addTerm() {
+  const kIn = addrow.querySelector(".newterm");
+  const k = kIn.value.trim();
+  const v = addrow.querySelector(".newth").value.trim();
+  kIn.classList.remove("bad");
+  if (!k) { kIn.classList.add("bad"); kIn.focus(); return; }
+  if (rowByTerm.has(k)) { kIn.classList.add("bad"); aiErr('term "' + k + '" already exists'); return; }
+  const entry = { term: k, th: v, count: 0, ex: false, sum: "" };
+  DATA.entries.unshift(entry);
+  entryByTerm.set(k, entry);
+  const div = document.createElement("div");
+  div.innerHTML = rowHtml(entry);
+  const row = div.firstChild;
+  rows.insertBefore(row, addrow.nextSibling);
+  rowByTerm.set(k, row);
+  markDirty(row);
+  kIn.value = "";
+  addrow.querySelector(".newth").value = "";
+  kIn.focus();
+  runSearch();
+}
+addrow.querySelector(".b-add").addEventListener("click", addTerm);
+addrow.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addTerm(); } });
 const aibatch = document.getElementById("aibatch");
 let sumRunning = false;
 let sumStop = false;
+// the chapter dropdown scopes the visible list, the count badges and the summarize-all batch
+const pool = () => {
+  const ch = chsel.value;
+  return ch ? DATA.entries.filter((e) => e.chs && e.chs[ch]) : DATA.entries;
+};
+function paintCounts() {
+  const ch = chsel.value;
+  for (const row of rows.querySelectorAll(".trow")) {
+    if (row.classList.contains("addrow")) continue;
+    const e = entryByTerm.get(row.dataset.t);
+    if (!e) continue;
+    const badge = row.querySelector(".cbadge");
+    badge.textContent = ch && e.chs ? e.chs[ch] || 0 : e.count;
+    badge.title = ch ? "occurrences in " + ch : "occurrences across all chapters";
+  }
+}
 function paintBatch() {
-  if (sumRunning) { aibatch.textContent = "stop AI"; return; }
-  const n = DATA.entries.filter((e) => e.ex && !(e.sum || "").trim()).length;
+  if (sumRunning) { aibatch.className = "btn danger"; aibatch.textContent = "Stop AI"; return; }
+  aibatch.className = "btn ai";
+  const n = pool().filter((e) => e.ex && !(e.sum || "").trim()).length;
   aibatch.hidden = !n;
-  aibatch.textContent = "summarize all (" + n + ")";
+  aibatch.textContent = "Summarize All (" + n + ")";
+  aibatch.title = chsel.value ? "ask the model for the missing notes of " + chsel.value + "'s terms" : "ask the model for every missing note";
 }
 async function commitSummary(e, text) {
   await aiPost("/save/summary", { kind: "term", key: e.term, summary: text });
@@ -977,7 +1412,7 @@ async function summarizeTerm(e) {
 }
 async function summarizeAll() {
   if (sumRunning) { sumStop = true; return; }
-  const targets = DATA.entries.filter((e) => e.ex && !(e.sum || "").trim());
+  const targets = pool().filter((e) => e.ex && !(e.sum || "").trim());
   if (!targets.length) return;
   sumRunning = true;
   sumStop = false;
@@ -1028,7 +1463,29 @@ function markDirty(row) {
 rows.addEventListener("input", (e) => {
   if (e.target.classList.contains("termth")) markDirty(e.target.closest(".trow"));
 });
+function applyRename(input) {
+  const row = input.closest(".trow");
+  const old = row.dataset.t;
+  const nk = input.value.trim();
+  if (!nk || nk === old) { input.value = old; return false; }
+  const clash = rowByTerm.has(nk) && rowByTerm.get(nk) !== row;
+  input.classList.toggle("bad", clash);
+  if (clash) aiErr('term "' + nk + '" already exists — save is blocked until it is renamed');
+  row.dataset.t = nk;
+  row.dataset.s = (nk + " " + row.querySelector(".termth").value + " " + row.querySelector(".sumedit").value).toLowerCase();
+  rowByTerm.delete(old);
+  rowByTerm.set(nk, row);
+  const entry = DATA.entries.find((x) => x.term === old);
+  if (entry) { entry.term = nk; entryByTerm.delete(old); entryByTerm.set(nk, entry); }
+  markDirty(row);
+  runSearch();
+  return true;
+}
+rows.addEventListener("keydown", (e) => {
+  if (e.target.classList.contains("termkey") && e.key === "Enter") { e.preventDefault(); applyRename(e.target); }
+});
 rows.addEventListener("change", async (e) => {
+  if (e.target.classList.contains("termkey")) { applyRename(e.target); return; }
   if (!e.target.classList.contains("sumedit")) return;
   const entry = DATA.entries.find((x) => x.term === e.target.closest(".trow").dataset.t);
   try {
@@ -1041,9 +1498,27 @@ rows.addEventListener("click", async (e) => {
   const b = e.target.closest(".b-del");
   if (b) {
     const row = b.closest(".trow");
+    const term = row.dataset.t;
+    const entry = DATA.entries.find((x) => x.term === term);
+    if (entry && !entry.ex) {
+      // a candidate is only a suggestion: hiding it persists to proof.json at once
+      ignored.add(term);
+      try {
+        await aiPost("/save/ignored", Object.fromEntries([...ignored].map((t) => [t, true])));
+        row.remove();
+        rowByTerm.delete(term);
+        entryByTerm.delete(term);
+        DATA.entries.splice(DATA.entries.indexOf(entry), 1);
+        runSearch();
+        aiNote('hidden "' + term + '" — candidates never enter glossary.json without a Thai spelling');
+      } catch (err) {
+        aiErr(err.message);
+      }
+      return;
+    }
     markDirty(row);
-    if (row.dataset.del) { delete row.dataset.del; row.classList.remove("del"); b.textContent = "del"; }
-    else { row.dataset.del = "1"; row.classList.add("del"); b.textContent = "keep"; }
+    if (row.dataset.del) { delete row.dataset.del; row.classList.remove("del"); b.textContent = "Del"; }
+    else { row.dataset.del = "1"; row.classList.add("del"); b.textContent = "Keep"; }
     return;
   }
   const ai = e.target.closest(".b-ai");
@@ -1063,25 +1538,41 @@ rows.addEventListener("click", async (e) => {
 });
 function runSearch() {
   const s = q.value.trim().toLowerCase();
+  const ch = chsel.value;
   let hits = 0, total = 0;
   for (const row of rows.querySelectorAll(".trow")) {
+    if (row.classList.contains("addrow")) continue;
     total++;
-    const m = !s || row.dataset.s.indexOf(s) >= 0;
+    const e = entryByTerm.get(row.dataset.t);
+    const m = (!s || row.dataset.s.indexOf(s) >= 0) && (!ch || (e && e.chs && e.chs[ch]));
     row.hidden = !m;
     if (m) hits++;
   }
-  count.textContent = s ? hits + " / " + total + " terms" : total + " terms";
+  count.textContent = (s || ch) ? hits + " / " + total + " terms" : total + " terms";
 }
 q.addEventListener("input", runSearch);
+chsel.addEventListener("change", () => { paintCounts(); runSearch(); paintBatch(); });
+paintCounts();
 runSearch();
 async function saveAll() {
   if (saving || !dirtyN) return;
   saving = true;
   const out = {};
+  let dup = null;
+  for (const el of rows.querySelectorAll(".termkey.bad")) el.classList.remove("bad");
   for (const row of rows.querySelectorAll(".trow")) {
+    if (row.classList.contains("addrow")) continue;
     if (row.dataset.del) continue;
+    const k = row.dataset.t;
     const v = row.querySelector(".termth").value.trim();
-    if (v) out[row.dataset.t] = v;
+    if (!v) continue;
+    if (out[k] !== undefined) { row.querySelector(".termkey").classList.add("bad"); dup = k; }
+    else out[k] = v;
+  }
+  if (dup) {
+    saving = false;
+    toast('duplicate term "' + dup + '" — rename one of the red rows, then save again', "err");
+    return;
   }
   try {
     const r = await fetch("/save/glossary", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(out) });
@@ -1108,11 +1599,19 @@ window.addEventListener("beforeunload", (e) => {
 
 const glossaryPage = (entries) => {
   const existingN = entries.filter((e) => e.ex).length;
-  const blobJson = JSON.stringify({ entries }).replace(/</g, "\\u003C");
-  const body = `<header><h1>glossary — ${escHtml(packLabel())}</h1><p class="sub">${existingN} in glossary.json · ${entries.length - existingN} new candidates from the script · save writes glossary.json</p></header>
-<nav><a class="c" href="/">index</a><a class="c" href="/cast">cast</a>${LM_HTML}<input id="q" type="search" placeholder="Search term or Thai" autocomplete="off"><span id="count"></span><button class="tab" id="aibatch" hidden>summarize all</button><button id="savebtn" hidden>save</button><span id="status"></span><span id="aistatus"></span>${CONTROLS_HTML}</nav>
-<main><div id="rows"></div></main>
-<script type="application/json" id="data">${blobJson}</script>`;
+  const manifest = readManifest();
+  const chapters = files.map((f) => {
+    const stem = f.replace(/\.jsonl$/, "");
+    return { stem, title_en: chapterMeta(manifest, stem).title_en };
+  });
+  const blobJson = JSON.stringify({ entries, chapters, ignored: Object.keys(sidecar.ignored) }).replace(/</g, "\\u003C");
+  const body = `<div id="top">
+    <div class="topbar"><a class="btn" href="/">Index</a><a class="btn on" href="/glossary">Glossary</a><a class="btn" href="/cast">Cast</a><span class="grow"></span><span id="status"></span><button class="btn primary" id="savebtn" hidden>Save (Ctrl+S)</button>${LM_HTML}${CONTROLS_HTML}</div>
+    <div class="toolbar"><select id="chsel" title="show only the terms that appear in this chapter"></select><input id="q" type="search" placeholder="Search term or Thai..." autocomplete="off"><span id="count"></span><button class="btn ai" id="aibatch" hidden>Summarize All</button><span class="grow"></span><span id="aistatus"></span></div>
+  </div>
+  <header><h1>Glossary — ${escHtml(packLabel())}</h1><p class="sub">${existingN} in glossary.json · ${entries.length - existingN} new candidates from the script · save writes glossary.json</p></header>
+  <main><div id="rows"></div></main>
+  <script type="application/json" id="data">${blobJson}</script>`;
   return page(`glossary — ${packLabel()}`, body, GLOSSARY_JS + LM_JS);
 };
 
@@ -1120,33 +1619,35 @@ const CAST_JS = `
 const DATA = JSON.parse(document.getElementById("data").textContent);
 const rows = document.getElementById("rows");
 const status = document.getElementById("status");
-const gsel = (g) => '<select class="gsel"><option value=""' + (g ? "" : " selected") + '>&mdash;</option><option value="m"' + (g === "m" ? " selected" : "") + '>m</option><option value="f"' + (g === "f" ? " selected" : "") + '>f</option></select>';
+const gsel = (g) => '<select class="gsel"><option value=""' + (g ? "" : " selected") + '>&mdash;</option><option value="m"' + (g === "m" ? " selected" : "") + '>Male</option><option value="f"' + (g === "f" ? " selected" : "") + '>Female</option></select>';
 const suggHtml = (s) => (s.sg === "m" || s.sg === "f") && s.sg !== s.g
-  ? '<span class="sugg">AI: ' + s.sg + ' <button class="b-apply" title="set the gender select to the AI suggestion">apply</button></span>'
+  ? '<span class="sugg">AI: ' + genderWord(s.sg) + ' <button class="b-apply" title="set the gender select to the AI suggestion">Apply</button></span>'
   : '<span class="sugg" hidden></span>';
+const head = '<div class="thead cast"><span>Speaker</span><span>Lines</span><span>Gender</span><span>Character Note & AI</span></div>';
 const rowHtml = (s) => '<div class="trow" data-spk="' + esc(s.name) + '"' + (s.g ? ' data-g="' + s.g + '"' : "") + '>'
-  + '<span class="spk">' + esc(s.name) + (s.g === "m" || s.g === "f" ? '<b class="g g-' + s.g + '">' + s.g + '</b>' : "") + '</span>'
+  + '<span class="spk">' + esc(s.name) + (s.g === "m" || s.g === "f" ? '<b class="g g-' + s.g + '">' + genderWord(s.g) + '</b>' : "") + '</span>'
   + '<span class="cbadge">' + s.count + '</span>'
   + gsel(s.g)
-  + '<span class="sumcell"><textarea class="sumedit">' + esc(s.sum || "") + '</textarea><span class="rowbtns"><button class="b-ai" title="ask LM Studio about this speaker">AI</button>' + suggHtml(s) + '</span></span>'
+  + '<span class="sumcell"><textarea class="sumedit" placeholder="Add character note...">' + esc(s.sum || "") + '</textarea><span class="rowbtns"><button class="b-ai" title="ask LM Studio about this speaker">AI</button>' + suggHtml(s) + '</span></span>'
   + '</div>';
-rows.innerHTML = DATA.speakers.map(rowHtml).join("");
+rows.innerHTML = head + DATA.speakers.map(rowHtml).join("");
 const rowBySpk = new Map();
 for (const row of rows.querySelectorAll(".trow")) rowBySpk.set(row.dataset.spk, row);
 const aibatch = document.getElementById("aibatch");
 let sumRunning = false;
 let sumStop = false;
 function paintBatch() {
-  if (sumRunning) { aibatch.textContent = "stop AI"; return; }
+  if (sumRunning) { aibatch.className = "btn danger"; aibatch.textContent = "Stop AI"; return; }
+  aibatch.className = "btn ai";
   const n = DATA.speakers.filter((s) => !(s.sum || "").trim()).length;
   aibatch.hidden = !n;
-  aibatch.textContent = "summarize all (" + n + ")";
+  aibatch.textContent = "Summarize All (" + n + ")";
 }
 function suggest(row, g) {
   const sugg = row.querySelector(".sugg");
   if (g !== "m" && g !== "f" || row.querySelector(".gsel").value === g) { sugg.hidden = true; return; }
   row.dataset.sg = g;
-  sugg.innerHTML = "AI: " + g + ' <button class="b-apply" title="set the gender select to the AI suggestion">apply</button>';
+  sugg.innerHTML = "AI: " + genderWord(g) + ' <button class="b-apply" title="set the gender select to the AI suggestion">Apply</button>';
   sugg.hidden = false;
 }
 async function commitSummary(s, text) {
@@ -1210,7 +1711,7 @@ async function saveCast() {
 }
 function paintBadge(row) {
   const g = row.dataset.g;
-  row.querySelector(".spk").innerHTML = esc(row.dataset.spk) + (g === "m" || g === "f" ? '<b class="g g-' + g + '">' + g + '</b>' : "");
+  row.querySelector(".spk").innerHTML = esc(row.dataset.spk) + (g === "m" || g === "f" ? '<b class="g g-' + g + '">' + genderWord(g) + '</b>' : "");
 }
 rows.addEventListener("click", async (e) => {
   const apply = e.target.closest(".b-apply");
@@ -1256,10 +1757,13 @@ const castPage = (speakers) => {
     return { name: s.name, count: s.count, g: cast[s.name] || "", sum: note.summary || "", sg: note.gender || "" };
   });
   const blobJson = JSON.stringify({ speakers: rows }).replace(/</g, "\\u003C");
-  const body = `<header><h1>cast — ${escHtml(packLabel())}</h1><p class="sub">${speakers.length} speaker${speakers.length === 1 ? "" : "s"} · ${Object.keys(cast).length} in pack.json cast · genders save into pack.json</p></header>
-<nav><a class="c" href="/">index</a><a class="c" href="/glossary">glossary</a>${LM_HTML}<button class="tab" id="aibatch" hidden>summarize all</button><span id="status"></span><span id="aistatus"></span>${CONTROLS_HTML}</nav>
-<main class="cast"><div id="rows"></div></main>
-<script type="application/json" id="data">${blobJson}</script>`;
+  const body = `<div id="top">
+    <div class="topbar"><a class="btn" href="/">Index</a><a class="btn" href="/glossary">Glossary</a><a class="btn on" href="/cast">Cast</a><span class="grow"></span><span id="status"></span>${LM_HTML}${CONTROLS_HTML}</div>
+    <div class="toolbar"><button class="btn ai" id="aibatch" hidden>Summarize All</button><span class="grow"></span><span id="aistatus"></span></div>
+  </div>
+  <header><h1>Cast — ${escHtml(packLabel())}</h1><p class="sub">${speakers.length} speaker${speakers.length === 1 ? "" : "s"} · ${Object.keys(cast).length} in pack.json cast · genders save into pack.json</p></header>
+  <main class="cast"><div id="rows"></div></main>
+  <script type="application/json" id="data">${blobJson}</script>`;
   return page(`cast — ${packLabel()}`, body, CAST_JS + LM_JS);
 };
 
@@ -1396,6 +1900,33 @@ const saveSummary = (raw) => {
   saveSidecar();
   return { code: 200, obj: { ok: true } };
 };
+const saveIgnored = (raw) => {
+  const body = tryParse(raw);
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return { code: 400, obj: { ok: false, error: "body must be a JSON object of term -> true" } };
+  for (const [k, v] of Object.entries(body)) {
+    if (!k.trim()) return { code: 400, obj: { ok: false, error: "ignored term is empty" } };
+    if (k.length > 120) return { code: 400, obj: { ok: false, error: "ignored term is over 120 chars" } };
+    if (v !== true) return { code: 400, obj: { ok: false, error: "ignored value must be true" } };
+  }
+  sidecar.ignored = body;
+  saveSidecar();
+  return { code: 200, obj: { ok: true, ignored: Object.keys(body).length } };
+};
+// proof states for one chapter, keyed by the line's en text: "ai" = the Thai
+// came from the model and waits for a human check, "ok" = checked and proofed
+const saveProof = (stem, raw) => {
+  const body = tryParse(raw);
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return { code: 400, obj: { ok: false, error: "body must be a JSON object of en -> ai|ok" } };
+  for (const [k, v] of Object.entries(body)) {
+    if (!k.trim()) return { code: 400, obj: { ok: false, error: "proof key (en) is empty" } };
+    if (k.length > 4000) return { code: 400, obj: { ok: false, error: "proof key (en) is over 4000 chars" } };
+    if (v !== "ai" && v !== "ok") return { code: 400, obj: { ok: false, error: `proof value for "${k.slice(0, 60)}" must be "ai" or "ok"` } };
+  }
+  if (Object.keys(body).length) sidecar.proof[stem] = body;
+  else delete sidecar.proof[stem];
+  saveSidecar();
+  return { code: 200, obj: { ok: true, marked: Object.keys(body).length } };
+};
 const json = (res, code, obj, extra) => {
   res.writeHead(code, Object.assign({ "Content-Type": "application/json; charset=utf-8" }, extra || {}));
   res.end(JSON.stringify(obj));
@@ -1517,14 +2048,17 @@ const server = http.createServer(async (req, res) => {
         if (en !== undefined && (typeof en !== "string" || !en.trim())) return { code: 400, obj: { ok: false, error: "en must be a non-empty string" } };
         const manifest = readManifest();
         const meta = chapterMeta(manifest, stem);
+        const eff = (en || lines[li].en || "").trim();
         if (lines[li].type === "title") {
-          const eff = (en || lines[li].en || "").trim();
           const hit = [[meta.title_en, meta.title_th], [meta.subtitle_en, meta.subtitle_th]].find(([e, t]) => typeof e === "string" && e.trim() === eff && typeof t === "string" && t.trim());
           if (hit) return { code: 200, obj: { ok: true, th: hit[1].trim() } };
         }
-        const th = cleanThai(await lmChat(translatePrompt(manifest, meta, lines, li, en)));
-        if (!th) return { code: 502, obj: { ok: false, error: "LM Studio returned an empty translation" } };
-        return { code: 200, obj: { ok: true, th } };
+        if (!/[A-Za-z0-9]/.test(eff)) return { code: 200, obj: { ok: true, th: eff } };
+        const draft = cleanThai(await lmChat(translatePrompt(manifest, meta, lines, li, en)));
+        if (!draft) return { code: 502, obj: { ok: false, error: "LM Studio returned an empty translation" } };
+        // the prompt asks for glossary spellings; this guarantees it on this line's own terms
+        const { th, applied } = applyGlossary(draft, glossaryHits(eff));
+        return { code: 200, obj: { ok: true, th, applied } };
       } catch (e) {
         return { code: 502, obj: { ok: false, error: e.message } };
       }
@@ -1544,6 +2078,23 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/save/summary") {
     if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed, use POST" }, { Allow: "POST" });
     withBody(req, res, saveSummary);
+    return;
+  }
+  if (pathname === "/save/ignored") {
+    if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed, use POST" }, { Allow: "POST" });
+    withBody(req, res, saveIgnored);
+    return;
+  }
+  if (pathname.startsWith("/save/proof/")) {
+    if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed, use POST" }, { Allow: "POST" });
+    let stem = null;
+    try {
+      stem = decodeURIComponent(pathname.slice("/save/proof/".length));
+    } catch {}
+    if (!stem || stem.includes("/") || stem.includes("\\") || !stems.has(stem)) {
+      return json(res, 404, { ok: false, error: "unknown chapter stem" });
+    }
+    withBody(req, res, (raw) => saveProof(stem, raw));
     return;
   }
   if (pathname.startsWith("/save/")) {
