@@ -269,7 +269,7 @@ const translateSystem = (genderless) => [
   "You translate one line of a game script from English into Thai (target_lang th).",
   genderless
     ? "Genderless style: no ครับ ค่ะ คะ จ้า จ้ะ นะครับ นะคะ anywhere; first person is ฉัน, never ผม or หนู."
-    : "Match pronouns and sentence-ending particles to the speaker's personality, character profile, and the emotional tone of the scene. Do NOT force polite particles (ครับ, ค่ะ, คะ) just because a character's gender is male or female—only use them when the character is genuinely polite, formal, or speaking respectfully in that context.",
+    : "Strictly follow the speaker's gender for Thai pronouns and particles: a female speaker MUST NEVER use male words (ผม, กระผม, ครับ, นะครับ), and a male speaker MUST NEVER use female words (ค่ะ, คะ, นะคะ, หนู). Use polite particles (ครับ, ค่ะ, คะ) only when the speaker's profile or the scene genuinely calls for politeness or formality; otherwise use natural casual endings or drop them.",
   "Glossary terms use their exact Thai spelling, given in the prompt.",
   'Keep "?", "!", "?!", "!!", "...", "…", "—" and quotation marks from the source, same form and same count. Drop only the statement full stop; a trailing "?" or "!" never disappears and the output never ends with ".".',
   'A line whose text is only punctuation or symbols (like "...", "?!", "***") has nothing to translate: output it unchanged.',
@@ -302,9 +302,21 @@ const translatePrompt = (manifest, meta, lines, li, en) => {
   const genderless = !!(manifest.style && manifest.style.genderless);
   const winEn = lines.slice(Math.max(0, li - 3), li + 4).map((x) => x.en || "").join("\n");
   const terms = glossaryHits(winEn);
+  const speakerName = (l.speaker || "").trim();
+  const isNarrator = !speakerName || speakerName.toLowerCase() === "narrator";
   const speakerInfo = cast[l.speaker];
   const g = typeof speakerInfo === "string" ? speakerInfo : speakerInfo?.gender;
   const profile = typeof speakerInfo === "object" ? speakerInfo?.summary : null;
+
+  const genderRule = isNarrator
+    ? "narrator (objective narration; NEVER add ฉัน/ผม or polite particles ครับ/ค่ะ/คะ unless the source explicitly has 'I'/'me')"
+    : genderless
+    ? "genderless (no ครับ/ค่ะ/คะ; use ฉัน only if the source uses 'I'/'me')"
+    : g === "m"
+    ? "male (NEVER use ค่ะ/คะ/หนู; if polite use ผม/ครับ)"
+    : g === "f"
+    ? "female (NEVER use ผม/ครับ/กระผม; if polite use ฉัน/ค่ะ/คะ)"
+    : "neutral (no ครับ/ค่ะ/คะ; use ฉัน only if the source uses 'I'/'me')";
   
   const parts = [
     `Game: ${manifest.name || manifest.id || "?"}`,
@@ -327,7 +339,11 @@ const translatePrompt = (manifest, meta, lines, li, en) => {
     parts.push("", "Context (after):");
     after.forEach((x, i) => parts.push(`${i + 1}. ${x.speaker || "???"}: ${x.en}`));
   }
-  parts.push("", "Translate the LAST line of this message into Thai. Output only the Thai:", en || l.en);
+  parts.push(
+    "",
+    `Translate the LAST line into Thai as ${l.speaker || "???"} [${genderRule}]. Output only the Thai:`,
+    en || l.en
+  );
   return [
     { role: "system", content: translateSystem(genderless) },
     { role: "user", content: parts.join("\n") },
